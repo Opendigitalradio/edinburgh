@@ -3,7 +3,7 @@ use serde::Serialize;
 use super::ensemble::Ensemble;
 use super::msc::AacpResult;
 use super::pad::dl::DlObject;
-use super::pad::mot::MotImage;
+use super::pad::mot::{MotImage, MotHeader};
 use super::DabStats;
 
 #[derive(Debug, Serialize)]
@@ -12,8 +12,9 @@ pub enum DabEvent {
     EnsembleUpdated(Ensemble),
     AacpFramesExtracted(AacpResult),
     //
-    MotImageReceived(MotImage),
     DlObjectReceived(DlObject),
+    MotHeaderReceived(MotHeader),
+    MotImageReceived(MotImage),
     //
     DabStatsUpdated(DabStats),
 }

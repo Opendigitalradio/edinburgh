@@ -331,6 +331,10 @@ impl DabEventHandler {
                         }
                     }
                 }
+                DabEvent::MotHeaderReceived(h) => {
+                    tracing::debug!("[{:2}] MOT header received", h.scid);
+
+                }
                 DabEvent::MotImageReceived(m) => {
                     tracing::debug!(
                         "[{:2}] MOT {:9} - {} bytes",

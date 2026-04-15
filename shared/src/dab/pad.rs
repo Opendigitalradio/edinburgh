@@ -203,15 +203,49 @@ impl DlDataGroup {
             data: Vec::new(),
         }
     }
+    fn init(&mut self) {
+        self.size_needed = 2 + 2;
+        self.data.clear();
+    }
     pub fn feed(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+        if payload.is_empty() {
+            return None;
+        }
+
         self.data.extend_from_slice(payload);
 
-        let field_len = (self.data[0] & 0x0F) + 1;
-        self.size_needed = 2 + field_len as usize + 2;
+        let is_command = self.data[0] & 0x10 != 0;
+        self.size_needed = if is_command {
+            match self.data[0] & 0x0F {
+                0b0001 => 2 + 2,
+                0b0010 => {
+                    if self.data.len() < 3 {
+                        return None;
+                    }
+
+                    let num_tags = (self.data[2] & 0x03) as usize + 1;
+                    2 + (1 + num_tags * 3) + 2
+                }
+                _ => 2 + 2,
+            }
+        } else {
+            let field_len = (self.data[0] & 0x0F) + 1;
+            2 + field_len as usize + 2
+        };
 
         if self.data.len() >= self.size_needed {
-            let mut complete = Vec::new();
-            std::mem::swap(&mut complete, &mut self.data);
+            let complete = self.data[..self.size_needed].to_vec();
+            let trailing = &self.data[self.size_needed..];
+
+            if !trailing.is_empty() && trailing.iter().any(|&byte| byte != 0x00) {
+                log::warn!(
+                    "DlDataGroup: oversized payload ({} > {}) - dropping non-zero trailing bytes",
+                    self.data.len(),
+                    self.size_needed
+                );
+            }
+
+            self.init();
             Some(complete)
         } else {
             None
@@ -413,18 +447,14 @@ impl PadDecoder {
                 self.next_dg_size = dg_size as usize;
             }
             2 | 3 => {
-                // log::debug!("CI: kind: {} - {} bytes - data: {:?}", ci.kind, ci.len, payload);
-
-                /*
                 let is_start = ci.kind == 2 && !is_continuation;
 
-                if is_start && self.dl_dg.data.is_empty() {
-                    log::debug!("DG: init");
+                if is_start {
                     self.dl_dg.init();
+                } else if self.dl_dg.data.is_empty() {
+                    log::debug!("PadDecoder: discarding DL continuation without active data group");
+                    return;
                 }
-                */
-
-                let _is_start = ci.kind == 2;
 
                 if let Some(data) = self.dl_dg.feed(payload) {
                     self.dl_decoder.feed(&data);
@@ -454,5 +484,44 @@ impl PadDecoder {
             }
             _ => log::warn!("Unhandled CI type: {}", ci.kind),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DlDataGroup;
+
+    #[test]
+    fn dl_data_group_resets_before_new_start() {
+        let mut dg = DlDataGroup::new();
+
+        assert!(dg.feed(&[0x41, 0x00, 0xAA]).is_none());
+        assert_eq!(dg.size_needed, 6);
+
+        dg.init();
+
+        let complete = dg
+            .feed(&[0x41, 0x00, b'P', b'a', 0x00, 0x00])
+            .expect("new DL data group should complete cleanly");
+
+        assert_eq!(complete, vec![0x41, 0x00, b'P', b'a', 0x00, 0x00]);
+        assert!(dg.data.is_empty());
+    }
+
+    #[test]
+    fn dl_plus_command_uses_tag_count_for_length() {
+        let mut dg = DlDataGroup::new();
+
+        let one_tag = dg
+            .feed(&[0x12, 0x00, 0x00, 0x04, 0x00, 0x02, 0xAA, 0xBB])
+            .expect("one-tag DL+ command should complete at 8 bytes");
+        assert_eq!(one_tag.len(), 8);
+
+        let two_tags = dg
+            .feed(&[
+                0x12, 0x00, 0x01, 0x04, 0x00, 0x02, 0x01, 0x03, 0x04, 0xAA, 0xBB, 0x00,
+            ])
+            .expect("two-tag DL+ command should complete with trailing padding dropped");
+        assert_eq!(two_tags.len(), 11);
     }
 }

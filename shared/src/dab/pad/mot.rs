@@ -5,6 +5,11 @@ use serde::Serialize;
 use std::fmt::Write;
 
 #[derive(Debug, Serialize)]
+pub struct MotHeader {
+    pub scid: u8,
+}
+
+#[derive(Debug, Serialize)]
 pub struct MotImage {
     pub scid: u8,
     pub mimetype: String,
@@ -311,6 +316,8 @@ impl MotDecoder {
 
                 if obj.header_complete {
                     obj.parse_header();
+
+                    emit_event(DabEvent::MotHeaderReceived(MotHeader { scid: self.scid }));
 
                     log::trace!(
                         "[{:>2}] MOT header complete: {} bytes - {:?}",

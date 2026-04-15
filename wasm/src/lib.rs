@@ -54,6 +54,10 @@ impl EDI {
                         let data = to_value(&aac).unwrap();
                         Some(Self::create_event("aac_segment", &data))
                     }
+                    DabEvent::MotHeaderReceived(mot) => {
+                        let data = to_value(&mot).unwrap();
+                        Some(Self::create_event("mot_header", &data))
+                    }
                     DabEvent::MotImageReceived(mot) => {
                         let data = to_value(&mot).unwrap();
                         Some(Self::create_event("mot_image", &data))

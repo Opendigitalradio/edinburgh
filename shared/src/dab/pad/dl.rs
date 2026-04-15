@@ -338,6 +338,8 @@ pub struct DlDecoder {
     scid: u8,
     current: Option<DlObject>,
     last_toggle: Option<u8>,
+    expected_seg_num: Option<u8>,
+    current_complete: bool,
 }
 
 impl DlDecoder {
@@ -346,6 +348,8 @@ impl DlDecoder {
             scid,
             current: None,
             last_toggle: None,
+            expected_seg_num: None,
+            current_complete: false,
         }
     }
 
@@ -363,18 +367,33 @@ impl DlDecoder {
         match (data[0] & 0x10 != 0, data[0] & 0x0F) {
             (true, 0b0001) => {
                 log::debug!("[{:2}] DL: CMD clear display", self.scid);
-                // TODO: implement reset
+                self.reset_current();
             }
             (true, 0b0010) => {
-                // TODO: abort if t != toggle
-                let _t = data[0] & 0x80;
-
                 if data.len() < 3 {
                     log::warn!(
                         "[{:2}] DL+ too short: expected min 3 bytes, got {}",
                         self.scid,
                         data.len()
                     );
+                    return None;
+                }
+
+                if self.current.as_ref().map(|current| current.toggle) != Some(toggle) {
+                    log::debug!(
+                        "[{:2}] DL+: link bit mismatch - ending current message",
+                        self.scid
+                    );
+                    self.flush();
+                    return None;
+                }
+
+                if !self.current_complete {
+                    log::debug!(
+                        "[{:2}] DL+: command received before DL message completed",
+                        self.scid
+                    );
+                    self.reset_current();
                     return None;
                 }
 
@@ -396,18 +415,48 @@ impl DlDecoder {
         }
 
         let nibble = (data[1] >> 4) & 0x0F;
-        let (_seg_no, charset) = if is_first {
+        let (seg_no, charset) = if is_first {
             (0, Some(nibble)) // charset = full 4 bits
         } else {
             (nibble & 0x07, None) // charset not in data
         };
 
-        // log::debug!("DL: seg = {}", seg_no);
+        if self.current.as_ref().map(|current| current.toggle) != Some(toggle) {
+            self.flush();
+        }
 
         if is_first {
             self.flush();
 
             self.current = Some(DlObject::new(self.scid, toggle, charset.unwrap_or(0)));
+            self.expected_seg_num = if is_last { None } else { Some(1) };
+            self.current_complete = is_last;
+        } else {
+            let expected_seg_num = match self.expected_seg_num {
+                Some(value) => value,
+                None => {
+                    log::debug!(
+                        "[{:2}] DL: discarding continuation without active first segment",
+                        self.scid
+                    );
+                    return None;
+                }
+            };
+
+            if expected_seg_num != seg_no {
+                log::debug!(
+                    "[{:2}] DL: segment number mismatch (got {}, expected {})",
+                    self.scid,
+                    seg_no,
+                    expected_seg_num
+                );
+                self.reset_current();
+                return None;
+            }
+
+            if self.current.is_none() {
+                return None;
+            }
         }
 
         let start = 2;
@@ -427,11 +476,11 @@ impl DlDecoder {
             return None;
         }
 
-        // log::debug!("DL current chars: {:?}", self.current.chars.len());
-
         if is_last {
-            // log::debug!("DL: {}", self.current.decode_label());
-            // self.reset();
+            self.expected_seg_num = None;
+            self.current_complete = true;
+        } else if !is_first {
+            self.expected_seg_num = Some(seg_no + 1);
         }
 
         None
@@ -491,9 +540,22 @@ impl DlDecoder {
         // log::debug!("DL+ it_toggle={}, it_running={}", it_toggle, it_running);
     }
 
+    fn reset_current(&mut self) {
+        self.current = None;
+        self.expected_seg_num = None;
+        self.current_complete = false;
+    }
+
     pub fn flush(&mut self) {
+        let current_complete = self.current_complete;
+        self.expected_seg_num = None;
+        self.current_complete = false;
+
         if let Some(current) = self.current.take() {
-            if !current.chars.is_empty() && self.last_toggle != Some(current.toggle) {
+            if current_complete
+                && !current.chars.is_empty()
+                && self.last_toggle != Some(current.toggle)
+            {
                 log::debug!(
                     "[{:2}] DL: {} - {:?}",
                     self.scid,
@@ -512,5 +574,98 @@ impl DlDecoder {
                 self.last_toggle = Some(current.toggle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DlDecoder;
+
+    fn dl_segment(toggle: u8, is_first: bool, is_last: bool, field2: u8, text: &[u8]) -> Vec<u8> {
+        let mut flags = (toggle & 0x01) << 7;
+        if is_first {
+            flags |= 0x40;
+        }
+        if is_last {
+            flags |= 0x20;
+        }
+        flags |= (text.len() as u8).saturating_sub(1) & 0x0F;
+
+        let mut bytes = vec![flags, field2 << 4];
+        bytes.extend_from_slice(text);
+        bytes
+    }
+
+    fn dl_plus_command(link: u8, item_toggle: u8, tags: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut bytes = vec![
+            ((link & 0x01) << 7) | 0x10 | 0x02,
+            0x00,
+            ((item_toggle & 0x01) << 3) | ((tags.len() as u8).saturating_sub(1) & 0x03),
+        ];
+
+        for (kind, start, len) in tags {
+            bytes.push(*kind & 0x7F);
+            bytes.push(*start & 0x7F);
+            bytes.push(len.saturating_sub(1) & 0x7F);
+        }
+
+        bytes
+    }
+
+    #[test]
+    fn assembles_multi_segment_label_in_order() {
+        let mut decoder = DlDecoder::new(1);
+
+        decoder.feed(&dl_segment(0, true, false, 0, b"Cool Session "));
+        decoder.feed(&dl_segment(0, false, true, 1, b"#154"));
+
+        let current = decoder
+            .current
+            .as_ref()
+            .expect("label should still be buffered");
+        assert_eq!(current.decode_label(), "Cool Session #154");
+        assert!(decoder.current_complete);
+        assert_eq!(decoder.expected_seg_num, None);
+    }
+
+    #[test]
+    fn drops_continuation_without_first_segment() {
+        let mut decoder = DlDecoder::new(1);
+
+        decoder.feed(&dl_segment(0, false, true, 1, b"Pat"));
+
+        assert!(decoder.current.is_none());
+        assert_eq!(decoder.last_toggle, None);
+    }
+
+    #[test]
+    fn drops_partial_label_on_toggle_mismatch() {
+        let mut decoder = DlDecoder::new(1);
+
+        decoder.feed(&dl_segment(0, true, false, 0, b"Cool "));
+        decoder.feed(&dl_segment(1, false, true, 1, b"Pat"));
+
+        assert!(decoder.current.is_none());
+        assert!(!decoder.current_complete);
+
+        decoder.feed(&dl_segment(1, true, true, 0, b"Pat"));
+
+        let current = decoder
+            .current
+            .as_ref()
+            .expect("new message should be active");
+        assert_eq!(current.decode_label(), "Pat");
+        assert!(decoder.current_complete);
+    }
+
+    #[test]
+    fn ignores_dl_plus_with_link_mismatch() {
+        let mut decoder = DlDecoder::new(1);
+
+        decoder.feed(&dl_segment(0, true, true, 0, b"Pat"));
+        decoder.feed(&dl_plus_command(1, 0, &[(4, 0, 3)]));
+
+        assert!(decoder.current.is_none());
+        assert_eq!(decoder.last_toggle, Some(0));
     }
 }

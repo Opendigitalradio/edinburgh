@@ -56,7 +56,7 @@ sudo apt install libasound2-dev
 sudo dnf install alsa-lib-devel
 ```
 
-Tu use `--features jack` / JACK audio output:
+To use `--features jack` / JACK audio output:
 
 ```shell
 # debian & co
