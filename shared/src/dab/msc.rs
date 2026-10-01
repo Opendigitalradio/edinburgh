@@ -2,7 +2,7 @@ use super::bus::{emit_event, DabEvent};
 use super::pad::PadDecoder;
 use crate::utils;
 use derive_more::Debug;
-use log;
+use log::{self};
 use serde::Serialize;
 use std::fmt;
 use thiserror::Error;
@@ -61,12 +61,13 @@ impl AudioFormat {
 
         // it would likely be better to actually "build" the ASC ;)
         let asc = match (samplerate, sbr, ps) {
-            (48, false, false) => vec![0x11, 0x8C], // 1 channel
+            (48, false, false) => vec![0x11, 0x8C],
             (48, true, false) => vec![0x13, 0x14, 0x56, 0xe5, 0x98],
             (48, false, true) => vec![],
             (48, true, true) => vec![0x13, 0x0C, 0x56, 0xE5, 0x9D, 0x48, 0x80],
             (_, false, false) => vec![],
-            (_, true, false) => vec![],
+            // check if this is correct
+            (_, true, false) => vec![0x14, 0x0C, 0x56, 0xE5, 0xAD, 0x48, 0x80],
             (_, false, true) => vec![],
             (_, true, true) => vec![0x14, 0x0C, 0x56, 0xE5, 0xAD, 0x48, 0x80],
         };

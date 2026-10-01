@@ -3,7 +3,7 @@ use serde::Serialize;
 use super::ensemble::Ensemble;
 use super::msc::AacpResult;
 use super::pad::dl::DlObject;
-use super::pad::mot::{MotImage, MotHeader};
+use super::pad::mot::{MotHeader, MotImage};
 use super::DabStats;
 
 #[derive(Debug, Serialize)]
