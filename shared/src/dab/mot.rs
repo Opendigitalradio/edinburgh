@@ -135,6 +135,21 @@ pub fn parse_params(data: &[u8]) -> Option<Vec<MotParam>> {
 #[derive(Debug, Serialize)]
 pub struct MotHeader {
     pub scid: u8,
+    pub transport_id: u16,
+    pub content_name: Option<String>,
+    pub content_type: Option<u8>,
+    pub content_subtype: Option<u16>,
+    pub body_size: Option<usize>,
+}
+
+/// reception progress of the MOT body (header mode, e.g. SLS)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MotProgress {
+    pub scid: u8,
+    pub transport_id: u16,
+    pub content_name: Option<String>,
+    pub received: usize,
+    pub total: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -244,6 +259,17 @@ impl MotObject {
         self.header_complete && self.body_complete
     }
 
+    /// progress of the body - available once the header has been parsed
+    pub fn progress(&self) -> Option<MotProgress> {
+        Some(MotProgress {
+            scid: self.scid,
+            transport_id: self.transport_id,
+            content_name: self.content_name.clone(),
+            received: self.body.len(),
+            total: self.body_size?,
+        })
+    }
+
     pub fn parse_header(&mut self) {
         let Some(info) = MotHeaderInfo::parse(&self.header) else {
             log::warn!("[{:>2}] MOT header invalid, skipping", self.scid);
@@ -329,7 +355,17 @@ impl MotDecoder {
                 if obj.header_complete {
                     obj.parse_header();
 
-                    emit_event(DabEvent::MotHeaderReceived(MotHeader { scid: self.scid }));
+                    emit_event(DabEvent::MotHeaderReceived(MotHeader {
+                        scid: self.scid,
+                        transport_id,
+                        content_name: obj.content_name.clone(),
+                        content_type: obj.content_type,
+                        content_subtype: obj.content_subtype,
+                        body_size: obj.body_size,
+                    }));
+                    if let Some(progress) = obj.progress() {
+                        emit_event(DabEvent::MotProgress(progress));
+                    }
 
                     log::trace!(
                         "[{:>2}] MOT header complete: {} bytes - {:?}",
@@ -400,6 +436,9 @@ impl MotDecoder {
                             obj.body.len(),
                             obj.body_size.unwrap_or(0)
                         );
+                        if let Some(progress) = obj.progress() {
+                            emit_event(DabEvent::MotProgress(progress));
+                        }
                     }
                 } else {
                     // if we start extracting in the middle of a transmission
@@ -411,5 +450,49 @@ impl MotDecoder {
                 log::debug!("MOT: skipping unsupported seg_type {}", seg_type);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::calc_crc16_ccitt;
+
+    // MOT data group (header mode): type, TransportId, segment, last flag, payload
+    fn dg(ty: u8, tid: u16, segment: u16, last: bool, payload: &[u8]) -> MscDataGroup {
+        let seg = segment | if last { 0x8000 } else { 0 };
+        let mut d = vec![0x70 | ty, 0x00];
+        d.extend(seg.to_be_bytes());
+        d.push(0x12);
+        d.extend(tid.to_be_bytes());
+        d.extend((payload.len() as u16).to_be_bytes());
+        d.extend(payload);
+        let crc = calc_crc16_ccitt(&d);
+        d.extend(crc.to_be_bytes());
+        MscDataGroup::from_bytes(&d)
+    }
+
+    // header core: body size 6, header size 7, content type 2 (image) / 3 (PNG)
+    const HEADER: [u8; 7] = [0x00, 0x00, 0x00, 0x60, 0x03, 0x84, 0x03];
+
+    #[test]
+    fn reports_body_progress() {
+        let mut d = MotDecoder::new(5);
+        let progress = |d: &MotDecoder| d.current.as_ref().and_then(|o| o.progress());
+
+        d.feed(&dg(3, 42, 0, true, &HEADER));
+        let p = progress(&d).unwrap();
+        assert_eq!((p.scid, p.transport_id, p.received, p.total), (5, 42, 0, 6));
+
+        d.feed(&dg(4, 42, 0, false, b"abc"));
+        assert_eq!(progress(&d).map(|p| p.received), Some(3));
+
+        // segments of another object are ignored
+        d.feed(&dg(4, 43, 1, false, b"xyz"));
+        assert_eq!(progress(&d).map(|p| p.received), Some(3));
+
+        // completed objects are handed over and reset the decoder
+        d.feed(&dg(4, 42, 1, true, b"def"));
+        assert!(d.current.is_none());
     }
 }

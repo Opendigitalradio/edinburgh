@@ -98,6 +98,7 @@ class EDInburgh {
   updateDL: typeof useEDIStore.prototype.updateDL
   updateSLS: typeof useEDIStore.prototype.updateSLS
   updateLogo: typeof useEDIStore.prototype.updateLogo
+  updateSlsProgress: typeof useEDIStore.prototype.updateSlsProgress
   updateSpiStatus: typeof useEDIStore.prototype.updateSpiStatus
   updateSpiServiceInformation: typeof useEDIStore.prototype.updateSpiServiceInformation
   updateSpiProgrammeInformation: typeof useEDIStore.prototype.updateSpiProgrammeInformation
@@ -118,6 +119,7 @@ class EDInburgh {
     updateDL,
     updateSLS,
     updateLogo,
+    updateSlsProgress,
     updateSpiStatus,
     updateSpiServiceInformation,
     updateSpiProgrammeInformation,
@@ -134,6 +136,7 @@ class EDInburgh {
     updateDL: typeof useEDIStore.prototype.updateDL
     updateSLS: typeof useEDIStore.prototype.updateSLS
     updateLogo: typeof useEDIStore.prototype.updateLogo
+    updateSlsProgress: typeof useEDIStore.prototype.updateSlsProgress
     updateSpiStatus: typeof useEDIStore.prototype.updateSpiStatus
     updateSpiServiceInformation: typeof useEDIStore.prototype.updateSpiServiceInformation
     updateSpiProgrammeInformation: typeof useEDIStore.prototype.updateSpiProgrammeInformation
@@ -153,6 +156,7 @@ class EDInburgh {
     this.updateDL = updateDL
     this.updateSLS = updateSLS
     this.updateLogo = updateLogo
+    this.updateSlsProgress = updateSlsProgress
     this.updateSpiStatus = updateSpiStatus
     this.updateSpiServiceInformation = updateSpiServiceInformation
     this.updateSpiProgrammeInformation = updateSpiProgrammeInformation
@@ -187,6 +191,10 @@ class EDInburgh {
 
     edi.addEventListener('dl_object', async (e: CustomEvent) => {
       await this.updateDL(e.detail as Types.DL)
+    })
+
+    edi.addEventListener('mot_progress', async (e: CustomEvent) => {
+      await this.updateSlsProgress(e.detail as Types.SlsProgress)
     })
 
     edi.addEventListener('spi_logo', async (e: CustomEvent) => {
@@ -645,6 +653,7 @@ const {
   updateDL,
   updateSLS,
   updateLogo,
+  updateSlsProgress,
   updateSpiStatus,
   updateSpiServiceInformation,
   updateSpiProgrammeInformation,
@@ -665,6 +674,7 @@ const edinburgh = new EDInburgh({
   updateDL,
   updateSLS,
   updateLogo,
+  updateSlsProgress,
   updateSpiStatus,
   updateSpiServiceInformation,
   updateSpiProgrammeInformation,

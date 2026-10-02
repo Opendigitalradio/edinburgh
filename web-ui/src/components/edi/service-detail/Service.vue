@@ -26,6 +26,17 @@ const hasDlPlus = computed(() => {
   return (service.value?.dl?.dl_plus ?? []).length
 })
 
+// reception of the next SLS image
+const slsProgress = computed(() => {
+  const p = service.value?.slsProgress
+  if (!p || !p.total) return null
+  return {
+    percent: Math.min(100, Math.round((p.received / p.total) * 100)),
+    received: (p.received / 1000).toFixed(1),
+    total: (p.total / 1000).toFixed(1),
+  }
+})
+
 defineProps<{ level: Types.Level }>()
 </script>
 
@@ -102,6 +113,15 @@ defineProps<{ level: Types.Level }>()
             <span class="size">{{ ((service.sls?.len ?? 0) / 1000).toFixed(2) }} kB</span>
           </figcaption>
         </figure>
+        <template v-if="slsProgress">
+          <div class="sls-progress-label">
+            receiving {{ slsProgress.percent }}% · {{ slsProgress.received }} /
+            {{ slsProgress.total }} kB
+          </div>
+          <div class="sls-progress">
+            <span class="bar" :style="{ width: `${slsProgress.percent}%` }" />
+          </div>
+        </template>
         <div v-if="service.sls?.click_through_url" class="click-through-url">
           <a
             :href="service.sls.click_through_url"
@@ -290,6 +310,34 @@ defineProps<{ level: Types.Level }>()
             opacity: 1;
           }
         }
+      }
+
+      > .sls-progress {
+        position: absolute;
+        left: 2px;
+        right: 2px;
+        bottom: 0;
+        height: 2px;
+        background: hsl(var(--c-fg) / 0.1);
+
+        > .bar {
+          display: block;
+          height: 100%;
+          background: hsl(var(--c-fg));
+          transition: width 200ms ease-in-out;
+        }
+      }
+
+      > .sls-progress-label {
+        position: absolute;
+        top: 6px;
+        left: 6px;
+        padding: 2px 4px;
+        border-radius: 2px;
+        color: hsl(var(--c-bg));
+        background: hsl(var(--c-fg) / 75%);
+        font-family: var(--t-family-mono);
+        font-size: var(--t-fs-xs);
       }
 
       > .click-through-url {

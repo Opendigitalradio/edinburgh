@@ -1,7 +1,7 @@
 use serde::Serialize;
 
 use super::ensemble::Ensemble;
-use super::mot::{MotHeader, MotImage};
+use super::mot::{MotHeader, MotImage, MotProgress};
 use super::msc::AacpResult;
 use super::pad::dl::DlObject;
 use super::spi::{
@@ -18,6 +18,7 @@ pub enum DabEvent {
     //
     DlObjectReceived(DlObject),
     MotHeaderReceived(MotHeader),
+    MotProgress(MotProgress),
     MotImageReceived(MotImage),
     //
     SpiServiceInformationReceived(SpiServiceInformation),

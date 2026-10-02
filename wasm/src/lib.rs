@@ -103,6 +103,10 @@ impl EDI {
                         let data = to_value(&mot).unwrap();
                         Some(Self::create_event("mot_header", &data))
                     }
+                    DabEvent::MotProgress(progress) => {
+                        let data = to_value(&progress).unwrap();
+                        Some(Self::create_event("mot_progress", &data))
+                    }
                     DabEvent::MotImageReceived(mot) => {
                         let data = to_value(&mot).unwrap();
                         Some(Self::create_event("mot_image", &data))

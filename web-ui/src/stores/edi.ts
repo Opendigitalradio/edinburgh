@@ -54,6 +54,8 @@ export const useEDIStore = defineStore('edi', () => {
 
   const dls = ref<Types.DL[]>([])
   const sls = ref<Types.SLS[]>([])
+  // SLS images being received, by SubChId
+  const slsProgress = ref<Map<number, Types.SlsProgress>>(new Map())
 
   const logos = ref<Map<string, Types.SpiLogo>>(new Map())
 
@@ -86,6 +88,7 @@ export const useEDIStore = defineStore('edi', () => {
             audioFormat: audioFormats.value.get(comp.scid),
             dl: dls.value.find((v) => v.scid === comp.scid),
             sls: sls.value.find((v) => v.scid === comp.scid),
+            slsProgress: slsProgress.value.get(comp.scid),
             logo: logos.value.get(logoKey(ensemble.value.ecc, svc.sid)),
             isPlaying: svc.sid === selectedSid.value && playerStore.state === 'playing',
             // isPlaying: playerStore.state === 'playing',
@@ -124,6 +127,7 @@ export const useEDIStore = defineStore('edi', () => {
     audioFormats.value.clear()
     dls.value = []
     sls.value = []
+    slsProgress.value.clear()
     selectedSid.value = 0
     spiStatus.value = null
     spiServiceInformation.value.clear()
@@ -182,7 +186,14 @@ export const useEDIStore = defineStore('edi', () => {
     await set(val)
   }
 
+  const updateSlsProgress = async (val: Types.SlsProgress) => {
+    slsProgress.value.set(val.scid, val)
+  }
+
   const updateSLS = async (val: Types.SLS) => {
+    // the image is complete
+    slsProgress.value.delete(val.scid)
+
     const index = sls.value.findIndex((v) => v.scid === val.scid)
 
     // revoke old object URL if it exists
@@ -314,6 +325,7 @@ export const useEDIStore = defineStore('edi', () => {
     updateDL,
     updateSLS,
     updateLogo,
+    updateSlsProgress,
     updateSpiStatus,
     updateSpiServiceInformation,
     updateSpiProgrammeInformation,

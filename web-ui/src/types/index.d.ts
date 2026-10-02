@@ -36,6 +36,16 @@ export interface Service {
   dl?: DL
   sls?: SLS
   logo?: SpiLogo
+  slsProgress?: SlsProgress
+}
+
+// reception progress of the next SLS image
+export interface SlsProgress {
+  scid: number
+  transport_id: number
+  content_name?: string
+  received: number
+  total: number
 }
 
 interface DlPlusTag {
