@@ -103,6 +103,10 @@ impl EDI {
                         let data = to_value(&mot).unwrap();
                         Some(Self::create_event("mot_header", &data))
                     }
+                    DabEvent::PadStatsUpdated(stats) => {
+                        let data = to_value(&stats).unwrap();
+                        Some(Self::create_event("pad_stats", &data))
+                    }
                     DabEvent::MotProgress(progress) => {
                         let data = to_value(&progress).unwrap();
                         Some(Self::create_event("mot_progress", &data))

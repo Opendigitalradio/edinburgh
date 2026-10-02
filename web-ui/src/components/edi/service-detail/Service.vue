@@ -48,7 +48,9 @@ defineProps<{ level: Types.Level }>()
     <div class="info">
       <div class="info-section svc">
         <h2 class="label">
+          <!--
           <img v-if="service.logo?.url" :src="service.logo.url" alt="" class="logo" />
+          -->
           <span>{{ service?.label ?? '-' }}</span>
         </h2>
         <div>

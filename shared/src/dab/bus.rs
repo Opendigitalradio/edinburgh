@@ -2,7 +2,7 @@ use serde::Serialize;
 
 use super::ensemble::Ensemble;
 use super::mot::{MotHeader, MotImage, MotProgress};
-use super::msc::AacpResult;
+use super::msc::{AacpResult, PadStats};
 use super::pad::dl::DlObject;
 use super::spi::{
     SpiCarouselStatus, SpiEvent, SpiProgrammeInformation, SpiRawObject, SpiServiceInformation,
@@ -15,6 +15,7 @@ pub enum DabEvent {
     //
     EnsembleUpdated(Ensemble),
     AacpFramesExtracted(AacpResult),
+    PadStatsUpdated(PadStats),
     //
     DlObjectReceived(DlObject),
     MotHeaderReceived(MotHeader),

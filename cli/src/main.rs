@@ -353,6 +353,18 @@ impl DabEventHandler {
                         h.body_size.unwrap_or(0)
                     );
                 }
+                DabEvent::PadStatsUpdated(p) => {
+                    tracing::trace!(
+                        "[{:2}] PAD {} / {} bytes (DL {} MOT {} other {} unused {})",
+                        p.scid,
+                        p.pad_overhead + p.dl + p.mot + p.other + p.unused,
+                        p.total,
+                        p.dl,
+                        p.mot,
+                        p.other,
+                        p.unused
+                    );
+                }
                 DabEvent::MotProgress(p) => {
                     tracing::trace!("[{:2}] MOT progress {}/{}", p.scid, p.received, p.total);
                 }

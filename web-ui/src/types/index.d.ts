@@ -37,6 +37,23 @@ export interface Service {
   sls?: SLS
   logo?: SpiLogo
   slsProgress?: SlsProgress
+  padStats?: PadStats[]
+}
+
+// usage of a DAB+ sub-channel in bytes over duration_ms (about one per second)
+export interface PadStats {
+  scid: number
+  duration_ms: number
+  total: number
+  audio: number
+  framing: number
+  pad_overhead: number
+  dl: number
+  mot: number
+  other: number
+  unused: number
+  // reception time (ms since epoch), set in the store
+  t: number
 }
 
 // reception progress of the next SLS image

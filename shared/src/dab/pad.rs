@@ -68,6 +68,21 @@ impl XPadCI {
     }
 }
 
+/// how the bytes of one PAD field are used
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PadUsage {
+    /// F-PAD and X-PAD contents indicators
+    pub overhead: usize,
+    /// dynamic label (X-PAD application types 2 / 3)
+    pub dl: usize,
+    /// MOT, e.g. SLS (application types 12 / 13 and the data group length indicator)
+    pub mot: usize,
+    /// other or unknown applications
+    pub other: usize,
+    /// X-PAD bytes not covered by any subfield
+    pub unused: usize,
+}
+
 #[derive(Debug)]
 pub struct DlDataGroup {
     pub size_needed: usize,
@@ -188,64 +203,80 @@ impl PadDecoder {
             mot_decoder: MotDecoder::new(scid),
         }
     }
-    pub fn feed(&mut self, fpad_bytes: &[u8], xpad_bytes: &[u8]) {
+    pub fn feed(&mut self, fpad_bytes: &[u8], xpad_bytes: &[u8]) -> PadUsage {
+        let mut usage = PadUsage {
+            overhead: fpad_bytes.len(),
+            ..Default::default()
+        };
+
         if fpad_bytes.len() < 2 {
             log::warn!("PadDecoder: Missing FPAD bytes");
-            return;
+            return usage;
         }
 
-        let used_xpad_len = xpad_bytes.len().min(64);
-        let xpad: Vec<u8> = xpad_bytes[..used_xpad_len].iter().rev().copied().collect();
+        // DAB+: X-PAD bytes are stored in reverse order
+        let xpad: Vec<u8> = xpad_bytes.iter().rev().copied().collect();
 
         let fpad_type = fpad_bytes[0] >> 6;
         let xpad_ind = (fpad_bytes[0] & 0x30) >> 4;
         let ci_flag = fpad_bytes[1] & 0x02 != 0;
 
-        let prev_xpad_ci = self.last_xpad_ci.clone();
-        self.last_xpad_ci = None;
+        let prev_xpad_ci = self.last_xpad_ci.take();
 
         if fpad_type != 0b00 {
-            return;
+            usage.other += xpad.len();
+            return usage;
         }
 
         let (ci_list, ci_header_len) = if ci_flag {
             Self::build_ci_list(&xpad, fpad_bytes)
         } else if xpad_ind == 0b01 || xpad_ind == 0b10 {
-            if let Some(prev_ci) = &prev_xpad_ci {
-                if prev_ci.is_valid() {
-                    (vec![prev_ci.clone()], 0)
-                } else {
-                    return;
+            match &prev_xpad_ci {
+                // continuation: the whole X-PAD field carries data of the previous application
+                Some(prev_ci) if prev_ci.is_valid() => (
+                    vec![XPadCI {
+                        kind: prev_ci.kind,
+                        len: xpad.len(),
+                    }],
+                    0,
+                ),
+                // e.g. joined in the middle of a data group
+                _ => {
+                    usage.other += xpad.len();
+                    return usage;
                 }
-            } else {
-                return;
             }
         } else {
-            return;
+            usage.unused += xpad.len();
+            return usage;
         };
-
-        // if ci_list.is_empty() {
-        //     return;
-        // }
 
         if ci_list.is_empty() {
             if let Some(prev_ci) = prev_xpad_ci {
                 self.last_xpad_ci = Some(prev_ci);
             }
-            return;
+            usage.overhead += ci_header_len;
+            usage.unused += xpad.len().saturating_sub(ci_header_len);
+            return usage;
         }
 
         let payload_len: usize = ci_list.iter().map(|ci| ci.len).sum();
         let announced_len = ci_header_len + payload_len;
 
-        if announced_len != xpad.len() {
+        // the subfields may be shorter than the X-PAD field (the rest is unused),
+        // but they can not be longer
+        if announced_len > xpad.len() {
             log::warn!(
-                "PadDecoder: Announced X-PAD length mismatch ({} vs {}) — discarding",
+                "PadDecoder: Announced X-PAD length exceeds X-PAD field ({} > {}) — discarding",
                 announced_len,
                 xpad.len()
             );
-            return;
+            usage.other += xpad.len();
+            return usage;
         }
+
+        usage.overhead += ci_header_len;
+        usage.unused += xpad.len() - announced_len;
 
         let mut offset = ci_header_len;
         let mut ci_kind_continued: Option<i8> = None;
@@ -253,6 +284,12 @@ impl PadDecoder {
         for ci in ci_list.iter() {
             self.process_ci(false, ci, &xpad[offset..offset + ci.len]);
             offset += ci.len;
+
+            match ci.kind {
+                1 | 12 | 13 => usage.mot += ci.len,
+                2 | 3 => usage.dl += ci.len,
+                _ => usage.other += ci.len,
+            }
 
             match ci.kind {
                 1 => ci_kind_continued = Some(1),
@@ -271,6 +308,8 @@ impl PadDecoder {
         } else {
             log::debug!("No continuation set for last_xpad_ci");
         }
+
+        usage
     }
 
     fn build_ci_list(xpad: &[u8], fpad: &[u8]) -> (Vec<XPadCI>, usize) {
@@ -367,7 +406,64 @@ impl PadDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::DlDataGroup;
+    use super::{DlDataGroup, PadDecoder, PadUsage};
+
+    // F-PAD: type 00, variable size X-PAD, CI flag
+    const FPAD_CI: [u8; 2] = [0x20, 0x02];
+    const FPAD_CONTINUATION: [u8; 2] = [0x20, 0x00];
+
+    // X-PAD is carried in reverse order in DAB+ AUs
+    fn reversed(xpad: &[u8]) -> Vec<u8> {
+        xpad.iter().rev().copied().collect()
+    }
+
+    #[test]
+    fn accounts_variable_xpad_with_unused_bytes() {
+        let mut pad = PadDecoder::new(1);
+        // CI list: DL start (4 bytes), end marker - 4 bytes DL - 2 unused bytes
+        let xpad = [0x02, 0x00, 0x40, 0x00, b'a', b'b', 0x00, 0x00];
+
+        let usage = pad.feed(&FPAD_CI, &reversed(&xpad));
+        assert_eq!(
+            usage,
+            PadUsage {
+                overhead: 4,
+                dl: 4,
+                unused: 2,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn continuation_uses_the_whole_xpad_field() {
+        let mut pad = PadDecoder::new(1);
+        pad.feed(&FPAD_CI, &reversed(&[0x02, 0x00, 0x40, 0x00, b'a', b'b']));
+
+        // the next X-PAD field has a different size than the previous one
+        let usage = pad.feed(&FPAD_CONTINUATION, &reversed(&[b'c'; 7]));
+        assert_eq!((usage.dl, usage.overhead, usage.other), (7, 2, 0));
+    }
+
+    #[test]
+    fn accounts_mot_with_data_group_length_indicator() {
+        let mut pad = PadDecoder::new(1);
+        // CI list: DGLI (4 bytes), MOT start (6 bytes), end marker
+        let mut xpad = vec![0x01, 0x2C, 0x00];
+        xpad.extend([0x00, 0x20, 0x00, 0x00]);
+        xpad.extend([0u8; 6]);
+
+        let usage = pad.feed(&FPAD_CI, &reversed(&xpad));
+        assert_eq!((usage.mot, usage.overhead, usage.unused), (10, 5, 0));
+    }
+
+    #[test]
+    fn rejects_subfields_longer_than_the_xpad_field() {
+        let mut pad = PadDecoder::new(1);
+        // MOT start announces 6 bytes, only 2 present
+        let usage = pad.feed(&FPAD_CI, &reversed(&[0x2C, 0x00, 0x00, 0x00]));
+        assert_eq!((usage.other, usage.mot), (4, 0));
+    }
 
     #[test]
     fn dl_data_group_resets_before_new_start() {

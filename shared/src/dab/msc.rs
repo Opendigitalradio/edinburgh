@@ -126,11 +126,47 @@ pub struct PadResult {
     pub fpad: Vec<u8>,
     #[debug("{} bytes", xpad.len())]
     pub xpad: Vec<u8>,
+    // size of the data stream element carrying the PAD (header + PAD)
+    pub element_len: usize,
 }
 
 impl PadResult {
-    pub fn new(fpad: Vec<u8>, xpad: Vec<u8>) -> Self {
-        Self { fpad, xpad }
+    pub fn new(fpad: Vec<u8>, xpad: Vec<u8>, element_len: usize) -> Self {
+        Self {
+            fpad,
+            xpad,
+            element_len,
+        }
+    }
+}
+
+// superframes (5 x 24 ms) per PadStats event - about one per second
+const PAD_STATS_SUPERFRAMES: u32 = 8;
+
+/// how the capacity of a DAB+ sub-channel is used, in bytes over `duration_ms`.
+/// the categories add up to `total` (the sub-channel bitrate).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PadStats {
+    pub scid: u8,
+    pub duration_ms: u32,
+    pub total: usize,
+    pub audio: usize,
+    /// Reed-Solomon parity, superframe header, AU CRCs (and AUs with CRC errors)
+    pub framing: usize,
+    /// PAD data stream element header, F-PAD, X-PAD contents indicators
+    pub pad_overhead: usize,
+    pub dl: usize,
+    pub mot: usize,
+    pub other: usize,
+    pub unused: usize,
+}
+
+impl PadStats {
+    fn new(scid: u8) -> Self {
+        Self {
+            scid,
+            ..Default::default()
+        }
     }
 }
 
@@ -163,6 +199,7 @@ pub struct AacpExctractor {
     audio_format: Option<AudioFormat>,
     au_frames: Vec<Vec<u8>>,
     pad_decoder: PadDecoder,
+    pad_stats: PadStats,
     pub extract_pad: bool,
 }
 
@@ -181,6 +218,7 @@ impl AacpExctractor {
             audio_format: None,
             au_frames: Vec::new(),
             pad_decoder: PadDecoder::new(scid),
+            pad_stats: PadStats::new(scid),
             extract_pad: false,
         }
     }
@@ -254,6 +292,9 @@ impl AacpExctractor {
             }
         }
 
+        // bytes of this superframe attributed to audio / PAD - the rest is framing
+        let mut accounted = 0;
+
         for i in 0..self.au_count {
             let start = self.au_start[i];
             let end = self.au_start[i + 1];
@@ -278,10 +319,32 @@ impl AacpExctractor {
             // copy AU frames to buffer. do not forget to remove last two bytes (CRC)
             self.au_frames.push(au_data[..au_len - 2].to_vec());
 
-            let pad = Self::extract_pad(&au_data[..au_len - 2]);
-            if let Some(pad) = pad {
-                self.pad_decoder.feed(&pad.fpad, &pad.xpad);
+            let au_body = au_len - 2;
+            accounted += au_body;
+
+            match Self::extract_pad(&au_data[..au_body]) {
+                Some(pad) => {
+                    let usage = self.pad_decoder.feed(&pad.fpad, &pad.xpad);
+                    let stats = &mut self.pad_stats;
+                    let pad_len = pad.fpad.len() + pad.xpad.len();
+                    stats.audio += au_body - pad.element_len;
+                    stats.pad_overhead += pad.element_len - pad_len + usage.overhead;
+                    stats.dl += usage.dl;
+                    stats.mot += usage.mot;
+                    stats.other += usage.other;
+                    stats.unused += usage.unused;
+                }
+                None => self.pad_stats.audio += au_body,
             }
+        }
+
+        self.pad_stats.total += self.sf_len;
+        self.pad_stats.framing += self.sf_len - accounted;
+        self.pad_stats.duration_ms += 120;
+
+        if self.pad_stats.duration_ms >= PAD_STATS_SUPERFRAMES * 120 {
+            let stats = std::mem::replace(&mut self.pad_stats, PadStats::new(self.scid));
+            emit_event(DabEvent::PadStatsUpdated(stats));
         }
 
         let result: AacpResult =
@@ -382,7 +445,7 @@ impl AacpExctractor {
         let xpad_data = &au_data[pad_start..pad_start + pad_len - FPAD_LEN];
         let fpad_data = &au_data[pad_start + pad_len - FPAD_LEN..pad_start + pad_len];
 
-        let pad = PadResult::new(fpad_data.to_vec(), xpad_data.to_vec());
+        let pad = PadResult::new(fpad_data.to_vec(), xpad_data.to_vec(), pad_start + pad_len);
 
         Some(pad)
     }

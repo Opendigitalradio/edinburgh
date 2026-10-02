@@ -22,6 +22,7 @@ import Connection from '@/components/edi/connection/Connection.vue'
 import Ensemble from '@/components/edi/ensemble/Ensemble.vue'
 import ServiceTable from '@/components/edi/ensemble/ServiceTable.vue'
 import Spi from '@/components/edi/spi/Spi.vue'
+import PadChart from '@/components/edi/service-detail/PadChart.vue'
 import ServiceDetail from '@/components/edi/service-detail/Service.vue'
 import ServiceList from '@/components/edi/service-list/Services.vue'
 
@@ -99,6 +100,7 @@ class EDInburgh {
   updateSLS: typeof useEDIStore.prototype.updateSLS
   updateLogo: typeof useEDIStore.prototype.updateLogo
   updateSlsProgress: typeof useEDIStore.prototype.updateSlsProgress
+  updatePadStats: typeof useEDIStore.prototype.updatePadStats
   updateSpiStatus: typeof useEDIStore.prototype.updateSpiStatus
   updateSpiServiceInformation: typeof useEDIStore.prototype.updateSpiServiceInformation
   updateSpiProgrammeInformation: typeof useEDIStore.prototype.updateSpiProgrammeInformation
@@ -120,6 +122,7 @@ class EDInburgh {
     updateSLS,
     updateLogo,
     updateSlsProgress,
+    updatePadStats,
     updateSpiStatus,
     updateSpiServiceInformation,
     updateSpiProgrammeInformation,
@@ -137,6 +140,7 @@ class EDInburgh {
     updateSLS: typeof useEDIStore.prototype.updateSLS
     updateLogo: typeof useEDIStore.prototype.updateLogo
     updateSlsProgress: typeof useEDIStore.prototype.updateSlsProgress
+    updatePadStats: typeof useEDIStore.prototype.updatePadStats
     updateSpiStatus: typeof useEDIStore.prototype.updateSpiStatus
     updateSpiServiceInformation: typeof useEDIStore.prototype.updateSpiServiceInformation
     updateSpiProgrammeInformation: typeof useEDIStore.prototype.updateSpiProgrammeInformation
@@ -157,6 +161,7 @@ class EDInburgh {
     this.updateSLS = updateSLS
     this.updateLogo = updateLogo
     this.updateSlsProgress = updateSlsProgress
+    this.updatePadStats = updatePadStats
     this.updateSpiStatus = updateSpiStatus
     this.updateSpiServiceInformation = updateSpiServiceInformation
     this.updateSpiProgrammeInformation = updateSpiProgrammeInformation
@@ -191,6 +196,10 @@ class EDInburgh {
 
     edi.addEventListener('dl_object', async (e: CustomEvent) => {
       await this.updateDL(e.detail as Types.DL)
+    })
+
+    edi.addEventListener('pad_stats', async (e: CustomEvent) => {
+      await this.updatePadStats(e.detail as Types.PadStats)
     })
 
     edi.addEventListener('mot_progress', async (e: CustomEvent) => {
@@ -654,6 +663,7 @@ const {
   updateSLS,
   updateLogo,
   updateSlsProgress,
+  updatePadStats,
   updateSpiStatus,
   updateSpiServiceInformation,
   updateSpiProgrammeInformation,
@@ -675,6 +685,7 @@ const edinburgh = new EDInburgh({
   updateSLS,
   updateLogo,
   updateSlsProgress,
+  updatePadStats,
   updateSpiStatus,
   updateSpiServiceInformation,
   updateSpiProgrammeInformation,
@@ -721,6 +732,7 @@ const selectEnsemble = async (conn: { host: string; port: number }) => {
 
 const serviceTableExpanded = useStorage('edi/ensemble/service-table/expanded', false)
 const spiExpanded = useStorage('edi/ensemble/spi/expanded', false)
+const padExpanded = useStorage('edi/service/pad/expanded', false)
 const ensembleDiscoveryExpanded = useStorage('edi/ensemble/ensemble-discovery/expanded', false)
 
 const toggleServiceTable = () => {
@@ -765,7 +777,7 @@ const toggleEnsembleDiscovery = () => {
             <span v-if="spiExpanded" class="icon icon--close">⌃</span>
             <span v-else class="icon icon--open">⌄</span>
           </div>
-          <div @click.prevent="toggleEnsembleDiscovery()" class="toggle">
+          <div @click.prevent="toggleEnsembleDiscovery()" class="toggle toggle--right">
             <span class="label">Ensemble Discovery</span>
             <span v-if="ensembleDiscoveryExpanded" class="icon icon--close">⌃</span>
             <span v-else class="icon icon--open">⌄</span>
@@ -781,6 +793,21 @@ const toggleEnsembleDiscovery = () => {
 
     <Panel class="service-detail">
       <ServiceDetail :level="edinburgh.level.value" />
+      <template #sub-navigation>
+        <div class="sub-navigation">
+          <div @click.prevent="padExpanded = !padExpanded" class="toggle">
+            <span class="label">PAD</span>
+            <span v-if="padExpanded" class="icon icon--close">⌃</span>
+            <span v-else class="icon icon--open">⌄</span>
+          </div>
+        </div>
+      </template>
+      <template #sub-content>
+        <div v-if="padExpanded" class="pad-panel">
+          <PadChart v-if="selectedService?.padStats?.length" :samples="selectedService.padStats" />
+          <span v-else class="message">no PAD statistics received</span>
+        </div>
+      </template>
     </Panel>
 
     <Panel class="service-list">
@@ -826,37 +853,36 @@ main {
       margin-top: -8px;
       border-bottom: 1px solid hsl(var(--c-fg));
     }
+  }
 
-    .sub-navigation {
+  .sub-navigation {
+    display: flex;
+    gap: 48px;
+    padding: 0 8px;
+    border-top: 1px solid hsl(var(--c-fg));
+    .toggle {
       display: flex;
-      gap: 48px;
-      padding: 0 8px;
-      border-top: 1px solid hsl(var(--c-fg));
-      .toggle {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        height: 24px;
-        cursor: pointer;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      cursor: pointer;
 
-        // last toggle (ensemble discovery) on the right
-        &:last-child {
-          margin-left: auto;
+      &--right {
+        margin-left: auto;
+      }
+
+      > .label {
+        font-family: var(--t-family-mono);
+        font-size: var(--t-fs-s);
+      }
+
+      > .icon {
+        font-family: var(--t-family-mono);
+        &--open {
+          margin-top: -9px;
         }
-
-        > .label {
-          font-family: var(--t-family-mono);
-          font-size: var(--t-fs-s);
-        }
-
-        > .icon {
-          font-family: var(--t-family-mono);
-          &--open {
-            margin-top: -9px;
-          }
-          &--close {
-            margin-top: 5px;
-          }
+        &--close {
+          margin-top: 5px;
         }
       }
     }
@@ -865,6 +891,21 @@ main {
   .service-detail {
     margin-bottom: 20px;
     padding: 8px;
+    padding-bottom: 0;
+
+    .sub-navigation {
+      margin-top: 8px;
+    }
+
+    .pad-panel {
+      border-top: 1px solid hsl(var(--c-fg));
+      padding: 8px;
+
+      > .message {
+        font-family: var(--t-family-mono);
+        font-size: var(--t-fs-s);
+      }
+    }
   }
 
   .service-list {

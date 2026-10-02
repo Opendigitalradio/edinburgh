@@ -56,6 +56,10 @@ export const useEDIStore = defineStore('edi', () => {
   const sls = ref<Types.SLS[]>([])
   // SLS images being received, by SubChId
   const slsProgress = ref<Map<number, Types.SlsProgress>>(new Map())
+  // PAD / audio usage history (5 minutes) by SubChId
+  // ~1 sample / 960 ms - a bit more than the 2 minute chart window
+  const PAD_STATS_HISTORY = 130
+  const padStats = ref<Map<number, Types.PadStats[]>>(new Map())
 
   const logos = ref<Map<string, Types.SpiLogo>>(new Map())
 
@@ -89,6 +93,7 @@ export const useEDIStore = defineStore('edi', () => {
             dl: dls.value.find((v) => v.scid === comp.scid),
             sls: sls.value.find((v) => v.scid === comp.scid),
             slsProgress: slsProgress.value.get(comp.scid),
+            padStats: padStats.value.get(comp.scid),
             logo: logos.value.get(logoKey(ensemble.value.ecc, svc.sid)),
             isPlaying: svc.sid === selectedSid.value && playerStore.state === 'playing',
             // isPlaying: playerStore.state === 'playing',
@@ -128,6 +133,7 @@ export const useEDIStore = defineStore('edi', () => {
     dls.value = []
     sls.value = []
     slsProgress.value.clear()
+    padStats.value.clear()
     selectedSid.value = 0
     spiStatus.value = null
     spiServiceInformation.value.clear()
@@ -184,6 +190,13 @@ export const useEDIStore = defineStore('edi', () => {
     }
     const { set } = useSLSCache(svc.sid)
     await set(val)
+  }
+
+  const updatePadStats = async (val: Types.PadStats) => {
+    const history = padStats.value.get(val.scid) ?? []
+    history.push({ ...val, t: Date.now() })
+    if (history.length > PAD_STATS_HISTORY) history.shift()
+    padStats.value.set(val.scid, history)
   }
 
   const updateSlsProgress = async (val: Types.SlsProgress) => {
@@ -326,6 +339,7 @@ export const useEDIStore = defineStore('edi', () => {
     updateSLS,
     updateLogo,
     updateSlsProgress,
+    updatePadStats,
     updateSpiStatus,
     updateSpiServiceInformation,
     updateSpiProgrammeInformation,
