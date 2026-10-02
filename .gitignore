@@ -21,3 +21,5 @@ docs/local/*
 .codex/skills/.system/**
 !.codex/prompts/
 !.codex/prompts/**
+
+**/.omc/**

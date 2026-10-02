@@ -121,20 +121,13 @@ impl Fig0_1 {
                 offset += 1;
             }
 
-            // Ignore sc_id > 30
-            if id <= 30 {
-                subchannels.push(Subchannel {
-                    id,
-                    start,
-                    size,
-                    pl,
-                    bitrate,
-                });
-            }
-
-            // if id >= 30 {
-            //     println!("SCID: {} - start: {} size: {:?} bitrate: {:?}", id, start, size, bitrate);
-            // }
+            subchannels.push(Subchannel {
+                id,
+                start,
+                size,
+                pl,
+                bitrate,
+            });
         }
 
         Ok(Self { base, subchannels })
@@ -149,9 +142,14 @@ pub struct Fig0_2 {
 
 #[derive(Debug, Serialize)]
 pub struct ServiceComponent {
-    pub sid: u16,
+    pub sid: u32,
     pub tmid: u8,
-    pub scid: u8,
+    // ASCTy (TMId 0) or DSCTy (TMId 1)
+    pub ty: Option<u8>,
+    // SubChId - stream mode only
+    pub subchid: Option<u8>,
+    // SCId - packet mode only
+    pub packet_scid: Option<u16>,
     pub primary: bool,
     pub ca: bool,
 }
@@ -162,10 +160,12 @@ impl Fig0_2 {
         let mut offset = 0;
         let mut services = Vec::new();
 
-        while offset + 2 <= data.len() {
-            // service ID (SID) - first two bytes
-            let sid = u16::from_be_bytes([data[offset], data[offset + 1]]);
-            offset += 2;
+        // P/D flag: 16-bit SId (programme) or 32-bit SId (data)
+        let sid_len = if base.pd { 4 } else { 2 };
+
+        while offset + sid_len <= data.len() {
+            let sid = read_sid(&data[offset..], sid_len);
+            offset += sid_len;
 
             // check remaining bytes
             if offset >= data.len() {
@@ -181,28 +181,36 @@ impl Fig0_2 {
                 }
 
                 let tmid = (data[offset] & 0xC0) >> 6; // transport Mechanism ID
-                let _ascty = data[offset] & 0x3F; // audio Service Type (ignored)
-                let scid = data[offset + 1] >> 2; // subchannel ID
                 let primary = (data[offset + 1] & 0x02) != 0; // primary component flag
                 let ca = (data[offset + 1] & 0x01) != 0; // conditional Access flag
+
+                let (ty, subchid, packet_scid) = match tmid {
+                    // MSC stream mode - audio (ASCTy) / data (DSCTy)
+                    0 | 1 => (Some(data[offset] & 0x3F), Some(data[offset + 1] >> 2), None),
+                    // MSC packet mode - data: 12-bit SCId
+                    3 => (
+                        None,
+                        None,
+                        Some(
+                            (((data[offset] & 0x3F) as u16) << 6)
+                                | ((data[offset + 1] >> 2) as u16),
+                        ),
+                    ),
+                    _ => (None, None, None),
+                };
                 offset += 2;
 
-                // astci  0: DAB
-                // ascti 63: DAB+
-                // log::debug!("ASCTI: {}", ascty);
-
                 // ignore CA (Conditional Access) components
-                if !ca {
+                if !ca && tmid != 2 {
                     services.push(ServiceComponent {
                         sid,
                         tmid,
-                        scid,
+                        ty,
+                        subchid,
+                        packet_scid,
                         primary,
                         ca,
                     });
-
-                    // log::debug!("FIG0/2: SID: 0x{:04X}, TMID: {}, scid: {}, Primary: {}, CA: {}",
-                    //            sid, tmid, scid, primary, ca);
                 }
             }
         }
@@ -214,11 +222,13 @@ impl Fig0_2 {
 #[derive(Debug, Serialize)]
 pub struct Fig0_3 {
     base: Fig0,
+    pub components: Vec<PacketComponent>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PacketComponent {
     pub scid: u16,           // 12 bits
-    pub rfa: u8,             // 3 bits
-    pub scca_flag: bool,     // 1 bit
-    pub dg_flag: bool,       // 1 bit
-    pub rfu: bool,           // 1 bit
+    pub dg_flag: bool,       // 1 bit - true: data groups are NOT used
     pub dscty: u8,           // 6 bits
     pub subchid: u8,         // 6 bits
     pub packet_address: u16, // 10 bits
@@ -226,50 +236,116 @@ pub struct Fig0_3 {
 }
 
 impl Fig0_3 {
+    // FIG 0/3 - Service component in packet mode (MCI)
     pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
-        if data.len() < 5 {
+        let mut components = Vec::new();
+        let mut offset = 0;
+
+        while offset + 5 <= data.len() {
+            let d = &data[offset..];
+
+            let scid = ((d[0] as u16) << 4) | ((d[1] as u16) >> 4);
+            let scca_flag = (d[1] & 0x01) != 0;
+            let dg_flag = (d[2] & 0x80) != 0;
+            let dscty = d[2] & 0x3F;
+            let subchid = (d[3] >> 2) & 0x3F;
+            let packet_address = (((d[3] & 0x03) as u16) << 8) | (d[4] as u16);
+            offset += 5;
+
+            let scca = if scca_flag {
+                if offset + 2 > data.len() {
+                    return Err(FigError::InvalidSize { l: data.len() });
+                }
+                let scca = u16::from_be_bytes([data[offset], data[offset + 1]]);
+                offset += 2;
+                Some(scca)
+            } else {
+                None
+            };
+
+            components.push(PacketComponent {
+                scid,
+                dg_flag,
+                dscty,
+                subchid,
+                packet_address,
+                scca,
+            });
+        }
+
+        if components.is_empty() {
             return Err(FigError::InvalidSize { l: data.len() });
         }
 
-        let b0 = data[0];
-        let b1 = data[1];
-        let b2 = data[2];
-        let b3 = data[3];
-        let b4 = data[4];
-
-        let scid = ((b0 as u16) << 4) | ((b1 as u16) >> 4);
-        let rfa = (b1 & 0x0E) >> 1;
-        let scca_flag = (b1 & 0x01) != 0;
-
-        let dg_flag = (b2 & 0x80) != 0;
-        let rfu = (b2 & 0x40) != 0;
-        let dscty = b2 & 0x3F;
-
-        let subchid = (b3 >> 2) & 0x3F;
-        let packet_address = (((b3 & 0x03) as u16) << 8) | (b4 as u16);
-
-        let scca = if scca_flag {
-            if data.len() < 7 {
-                return Err(FigError::InvalidSize { l: data.len() });
-            }
-            Some(u16::from_be_bytes([data[5], data[6]]))
-        } else {
-            None
-        };
-
-        Ok(Self {
-            base,
-            scid,
-            rfa,
-            scca_flag,
-            dg_flag,
-            rfu,
-            dscty,
-            subchid,
-            packet_address,
-            scca,
-        })
+        Ok(Self { base, components })
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Fig0_8 {
+    base: Fig0,
+    pub components: Vec<GlobalComponent>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GlobalComponent {
+    pub sid: u32,
+    pub scids: u8,
+    // short form: SubChId (stream mode)
+    pub subchid: Option<u8>,
+    // long form: SCId (packet mode)
+    pub packet_scid: Option<u16>,
+}
+
+impl Fig0_8 {
+    // FIG 0/8 - Service component global definition (MCI)
+    pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
+        let sid_len = if base.pd { 4 } else { 2 };
+        let mut components = Vec::new();
+        let mut offset = 0;
+
+        while offset + sid_len + 2 <= data.len() {
+            let sid = read_sid(&data[offset..], sid_len);
+            offset += sid_len;
+
+            let ext_flag = data[offset] & 0x80 != 0;
+            let scids = data[offset] & 0x0F;
+            offset += 1;
+
+            let long_form = data[offset] & 0x80 != 0;
+            let (subchid, packet_scid) = if long_form {
+                if offset + 2 > data.len() {
+                    return Err(FigError::InvalidSize { l: data.len() });
+                }
+                let scid = u16::from_be_bytes([data[offset], data[offset + 1]]) & 0x0FFF;
+                offset += 2;
+                (None, Some(scid))
+            } else {
+                let subchid = data[offset] & 0x3F;
+                offset += 1;
+                (Some(subchid), None)
+            };
+
+            if ext_flag {
+                offset += 1;
+            }
+
+            components.push(GlobalComponent {
+                sid,
+                scids,
+                subchid,
+                packet_scid,
+            });
+        }
+
+        Ok(Self { base, components })
+    }
+}
+
+fn read_sid(data: &[u8], len: usize) -> u32 {
+    data[..len]
+        .iter()
+        .fold(0u32, |acc, &b| (acc << 8) | b as u32)
 }
 
 #[derive(Debug, Serialize)]
@@ -328,9 +404,9 @@ impl Fig0_5 {
 #[derive(Debug, Serialize)]
 pub struct Fig0_9 {
     base: Fig0,
-    lto: i32,
-    ecc: u8,
-    int_table_id: u8,
+    pub lto: i32,
+    pub ecc: u8,
+    pub int_table_id: u8,
 }
 
 impl Fig0_9 {
@@ -518,19 +594,21 @@ pub struct Fig0_13 {
 
 #[derive(Debug, Serialize)]
 pub struct ServiceUA {
-    pub sid: u16,
+    pub sid: u32,
     pub scids: u8,
     pub uas: Vec<tables::UserApplication>,
 }
 
 impl Fig0_13 {
+    // FIG 0/13 - User application information (MCI)
     pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
+        let sid_len = if base.pd { 4 } else { 2 };
         let mut services = Vec::new();
         let mut offset = 0;
 
-        while offset + 3 <= data.len() {
-            let sid = u16::from_be_bytes([data[offset], data[offset + 1]]);
-            offset += 2;
+        while offset + sid_len < data.len() {
+            let sid = read_sid(&data[offset..], sid_len);
+            offset += sid_len;
 
             let scids = data[offset] >> 4;
             let num_uas = data[offset] & 0x0F;
@@ -589,7 +667,7 @@ pub struct Fig1_0 {
 }
 impl Fig1_0 {
     pub fn from_bytes(base: Fig1, data: &[u8]) -> Result<Self, FigError> {
-        if data.len() < 18 {
+        if data.len() < 20 {
             return Err(FigError::InvalidSize { l: data.len() });
         }
 
@@ -631,7 +709,7 @@ pub struct Fig1_1 {
 
 impl Fig1_1 {
     pub fn from_bytes(base: Fig1, data: &[u8]) -> Result<Self, FigError> {
-        if data.len() < 18 {
+        if data.len() < 20 {
             return Err(FigError::InvalidSize { l: data.len() });
         }
 
@@ -664,6 +742,37 @@ impl Fig1_1 {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Fig1_5 {
+    base: Fig1,
+    pub sid: u32,
+    pub label: String,
+    pub short_label: String,
+}
+
+impl Fig1_5 {
+    // FIG 1/5 - Data service label (32-bit SId)
+    pub fn from_bytes(base: Fig1, data: &[u8]) -> Result<Self, FigError> {
+        if data.len() < 22 {
+            return Err(FigError::InvalidSize { l: data.len() });
+        }
+
+        let sid = read_sid(data, 4);
+        let label = decode_chars(&data[4..20], base.charset)
+            .trim_end()
+            .to_string();
+        let short_label =
+            Fig1_1::derive_short_label(&label, u16::from_be_bytes([data[20], data[21]]));
+
+        Ok(Self {
+            base,
+            sid,
+            label,
+            short_label,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct Fig1_4 {
     base: Fig1,
 }
@@ -682,6 +791,7 @@ pub enum Fig {
     F0_2(Fig0_2),
     F0_3(Fig0_3),
     F0_5(Fig0_5),
+    F0_8(Fig0_8),
     F0_9(Fig0_9),
     F0_10(Fig0_10),
     F0_13(Fig0_13),
@@ -689,6 +799,7 @@ pub enum Fig {
     F1_0(Fig1_0),
     F1_1(Fig1_1),
     F1_4(Fig1_4),
+    F1_5(Fig1_5),
 }
 
 #[derive(Debug, Error)]
@@ -720,7 +831,7 @@ pub struct FicDecoder {
 
 impl FicDecoder {
     pub fn from_bytes(data: &[u8]) -> Result<Vec<Fig>, FicError> {
-        if (data.len() % 32) != 0 {
+        if !data.len().is_multiple_of(32) {
             return Err(FicError::SizeInvalid { l: data.len() });
         }
 
@@ -800,6 +911,7 @@ impl FicDecoder {
             2 => Ok(Fig::F0_2(Fig0_2::from_bytes(base, &data[1..])?)),
             3 => Ok(Fig::F0_3(Fig0_3::from_bytes(base, &data[1..])?)),
             5 => Ok(Fig::F0_5(Fig0_5::from_bytes(base, &data[1..])?)),
+            8 => Ok(Fig::F0_8(Fig0_8::from_bytes(base, &data[1..])?)),
             9 => Ok(Fig::F0_9(Fig0_9::from_bytes(base, &data[1..])?)),
             10 => Ok(Fig::F0_10(Fig0_10::from_bytes(base, &data[1..])?)),
             13 => Ok(Fig::F0_13(Fig0_13::from_bytes(base, &data[1..])?)),
@@ -826,6 +938,7 @@ impl FicDecoder {
             0 => Ok(Fig::F1_0(Fig1_0::from_bytes(base, &data[1..])?)),
             1 => Ok(Fig::F1_1(Fig1_1::from_bytes(base, &data[1..])?)),
             4 => Ok(Fig::F1_4(Fig1_4::from_bytes(base, &data[1..])?)),
+            5 => Ok(Fig::F1_5(Fig1_5::from_bytes(base, &data[1..])?)),
             _ => Err(FigError::Unsupported { kind: ext }),
         }
     }
@@ -851,3 +964,108 @@ const UEP_BITRATES: [usize; 64] = [
 
 const EEP_A_SIZE_FACTORS: [usize; 4] = [12, 8, 6, 4];
 const EEP_B_SIZE_FACTORS: [usize; 4] = [27, 21, 18, 15];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // FIG bodies (FIG type 0/1 header byte included) captured from a live ODR-DabMux ensemble
+    // carrying an SPI service in packet mode.
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn parses_fig0_2_data_service_with_32bit_sid() {
+        let Fig::F0_2(fig) = FicDecoder::decode_fig0(&hex("224401000101c002")).unwrap() else {
+            panic!("expected FIG 0/2");
+        };
+        assert_eq!(fig.services.len(), 1);
+        let c = &fig.services[0];
+        assert_eq!(c.sid, 0x4401_0001);
+        assert_eq!(c.tmid, 3);
+        assert_eq!(c.packet_scid, Some(0));
+        assert_eq!(c.subchid, None);
+        assert!(c.primary);
+    }
+
+    #[test]
+    fn parses_fig0_2_audio_service() {
+        // SId 0x4F32, 1 component, TMId 0, ASCTy 63 (DAB+), SubChId 1, primary
+        let Fig::F0_2(fig) = FicDecoder::decode_fig0(&hex("024f32013f06")).unwrap() else {
+            panic!("expected FIG 0/2");
+        };
+        let c = &fig.services[0];
+        assert_eq!(
+            (c.sid, c.tmid, c.ty, c.subchid),
+            (0x4F32, 0, Some(63), Some(1))
+        );
+        assert!(c.primary);
+    }
+
+    #[test]
+    fn parses_fig0_3_packet_component() {
+        let Fig::F0_3(fig) = FicDecoder::decode_fig0(&hex("0300003c7801")).unwrap() else {
+            panic!("expected FIG 0/3");
+        };
+        let pc = &fig.components[0];
+        assert_eq!(pc.scid, 0);
+        assert_eq!(pc.subchid, 30);
+        assert_eq!(pc.packet_address, 1);
+        assert_eq!(pc.dscty, 60);
+        assert!(!pc.dg_flag); // data groups are used
+    }
+
+    #[test]
+    fn parses_fig0_8_long_form() {
+        let Fig::F0_8(fig) = FicDecoder::decode_fig0(&hex("2844010001008000")).unwrap() else {
+            panic!("expected FIG 0/8");
+        };
+        let c = &fig.components[0];
+        assert_eq!(
+            (c.sid, c.scids, c.packet_scid, c.subchid),
+            (0x4401_0001, 0, Some(0), None)
+        );
+    }
+
+    #[test]
+    fn parses_fig0_13_spi_with_32bit_sid() {
+        let Fig::F0_13(fig) = FicDecoder::decode_fig0(&hex("2d440100010100e101")).unwrap() else {
+            panic!("expected FIG 0/13");
+        };
+        let s = &fig.services[0];
+        assert_eq!((s.sid, s.scids), (0x4401_0001, 0));
+        assert_eq!(s.uas, vec![tables::UserApplication::Spi]);
+    }
+
+    #[test]
+    fn parses_fig1_5_data_service_label() {
+        let data = hex("05440100014449475f535049202020202020202020fe00");
+        let Fig::F1_5(fig) = FicDecoder::decode_fig1(&data).unwrap() else {
+            panic!("expected FIG 1/5");
+        };
+        assert_eq!(fig.sid, 0x4401_0001);
+        assert_eq!(fig.label, "DIG_SPI");
+        assert_eq!(fig.short_label, "DIG_SPI");
+    }
+
+    #[test]
+    fn parses_fig0_9_ecc() {
+        let Fig::F0_9(fig) = FicDecoder::decode_fig0(&hex("0984e10140e01498")).unwrap() else {
+            panic!("expected FIG 0/9");
+        };
+        assert_eq!(fig.ecc, 0xE1);
+    }
+
+    #[test]
+    fn keeps_subchannel_ids_above_30() {
+        // SubChId 63, start 0, short form, table index 0
+        let Fig::F0_1(fig) = FicDecoder::decode_fig0(&hex("01fc0000")).unwrap() else {
+            panic!("expected FIG 0/1");
+        };
+        assert_eq!(fig.subchannels[0].id, 63);
+    }
+}

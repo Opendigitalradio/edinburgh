@@ -454,9 +454,7 @@ impl DlDecoder {
                 return None;
             }
 
-            if self.current.is_none() {
-                return None;
-            }
+            self.current.as_ref()?;
         }
 
         let start = 2;

@@ -1,9 +1,13 @@
 use serde::Serialize;
 
 use super::ensemble::Ensemble;
+use super::mot::{MotHeader, MotImage};
 use super::msc::AacpResult;
 use super::pad::dl::DlObject;
-use super::pad::mot::{MotHeader, MotImage};
+use super::spi::{
+    SpiCarouselStatus, SpiEvent, SpiProgrammeInformation, SpiRawObject, SpiServiceInformation,
+    SpiServiceLogo,
+};
 use super::DabStats;
 
 #[derive(Debug, Serialize)]
@@ -16,7 +20,25 @@ pub enum DabEvent {
     MotHeaderReceived(MotHeader),
     MotImageReceived(MotImage),
     //
+    SpiServiceInformationReceived(SpiServiceInformation),
+    SpiProgrammeInformationReceived(SpiProgrammeInformation),
+    SpiServiceLogoReceived(SpiServiceLogo),
+    SpiCarouselStatusUpdated(SpiCarouselStatus),
+    SpiRawObjectReceived(SpiRawObject),
+    //
     DabStatsUpdated(DabStats),
+}
+
+impl From<SpiEvent> for DabEvent {
+    fn from(event: SpiEvent) -> Self {
+        match event {
+            SpiEvent::ServiceInformation(e) => DabEvent::SpiServiceInformationReceived(e),
+            SpiEvent::ProgrammeInformation(e) => DabEvent::SpiProgrammeInformationReceived(e),
+            SpiEvent::ServiceLogo(e) => DabEvent::SpiServiceLogoReceived(e),
+            SpiEvent::CarouselStatus(e) => DabEvent::SpiCarouselStatusUpdated(e),
+            SpiEvent::RawObject(e) => DabEvent::SpiRawObjectReceived(e),
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -28,7 +50,7 @@ mod platform {
     use std::rc::Rc;
 
     thread_local! {
-        static EVENT_TX: OnceCell<Rc<RefCell<UnboundedSender<DabEvent>>>> = OnceCell::new();
+        static EVENT_TX: OnceCell<Rc<RefCell<UnboundedSender<DabEvent>>>> = const { OnceCell::new() };
     }
 
     pub fn init_event_bus() -> UnboundedReceiver<DabEvent> {

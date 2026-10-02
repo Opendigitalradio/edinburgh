@@ -1,19 +1,26 @@
 pub mod bus;
+pub mod datagroup;
 mod ensemble;
 mod fic;
 mod frame;
+pub mod mot;
 pub mod msc;
+pub mod packet;
 pub mod pad;
+pub mod spi;
 mod tables;
 mod utils;
 
+use datagroup::MscDataGroup;
 use derive_more::Debug;
-pub use ensemble::{Ensemble, Subchannel};
+pub use ensemble::{Ensemble, PacketInfo, ServiceComponent, Subchannel, Transport};
 use frame::Frame;
 use frame::Tag;
 use log;
 use msc::{AacpExctractor, FeedResult};
+use packet::PacketDecoder;
 use serde::Serialize;
+use spi::SpiDecoder;
 
 use bus::{emit_event, DabEvent};
 
@@ -36,17 +43,40 @@ impl Drop for AacpFrame {
 }
 
 #[derive(Debug)]
+enum SubchannelDecoder {
+    Audio(Box<AacpExctractor>),
+    Packet(PacketChannel),
+}
+
+#[derive(Debug)]
+struct PacketChannel {
+    decoder: PacketDecoder,
+    // SPI applications by packet address
+    spi: Vec<(u16, SpiDecoder)>,
+}
+
+#[derive(Debug)]
 pub struct DabSubchannel {
     scid: u8,
-    audio_extractor: AacpExctractor,
+    decoder: SubchannelDecoder,
 }
 
 impl DabSubchannel {
-    pub fn new(scid: u8) -> Self {
-        DabSubchannel {
-            scid,
-            audio_extractor: AacpExctractor::new(scid),
-        }
+    fn new(scid: u8, transport: Transport, extract_pad: bool) -> Option<Self> {
+        let decoder = match transport {
+            Transport::StreamAudio => {
+                let mut extractor = AacpExctractor::new(scid);
+                extractor.extract_pad = extract_pad;
+                SubchannelDecoder::Audio(Box::new(extractor))
+            }
+            Transport::PacketData => SubchannelDecoder::Packet(PacketChannel {
+                decoder: PacketDecoder::new(),
+                spi: Vec::new(),
+            }),
+            // stream mode data is not decoded
+            Transport::StreamData => return None,
+        };
+        Some(DabSubchannel { scid, decoder })
     }
 }
 
@@ -129,58 +159,82 @@ impl DabSource {
                             }
                         }
 
-                        // AAC-segments
+                        // MSC sub-channel data
                         Tag::Est(tag) => {
                             let scid = tag.value[0] >> 2;
 
                             let slice_data = &tag.value[3..];
-                            let slice_len = (tag.len / 8).saturating_sub(3);
-
-                            if scid == 0 {
-                                let dbg = &slice_data[..slice_len.min(slice_data.len())];
-                                let head = &dbg[..dbg.len().min(8)];
-                                let tail = &dbg[dbg.len().saturating_sub(8)..];
-
-                                // until here dablin & edinburgh behave IDENTICA!
-                                println!(
-                                    "SLICE: scid={} len={} head={:02X?} tail={:02X?}",
-                                    scid, slice_len, head, tail
-                                );
-                            }
+                            let slice_len = (tag.len / 8).saturating_sub(3).min(slice_data.len());
+                            let slice_data = &slice_data[..slice_len];
 
                             let sc = match self.subchannels.iter_mut().find(|x| x.scid == scid) {
                                 Some(sc) => sc,
                                 None => {
-                                    let mut sc = DabSubchannel::new(scid);
-                                    sc.audio_extractor.extract_pad = self.scid == scid;
+                                    // wait until the FIC tells what the sub-channel carries
+                                    let Some(sc) =
+                                        self.ensemble.subchannel_transport(scid).and_then(|t| {
+                                            DabSubchannel::new(scid, t, self.scid == scid)
+                                        })
+                                    else {
+                                        continue;
+                                    };
                                     self.subchannels.push(sc);
                                     self.subchannels.last_mut().unwrap()
                                 }
                             };
 
-                            match sc
-                                .audio_extractor
-                                // .feed(&slice_data, slice_len)
-                                .feed(&slice_data[..slice_len], slice_len)
-                                .await
-                            {
-                                Ok(FeedResult::Complete(r)) => {
-                                    // "inject" audio format into ensemble
-                                    self.ensemble.update_audio_format(r.scid, r.audio_format);
+                            match &mut sc.decoder {
+                                SubchannelDecoder::Audio(extractor) => {
+                                    match extractor.feed(slice_data, slice_len).await {
+                                        Ok(FeedResult::Complete(r)) => {
+                                            // "inject" audio format into ensemble
+                                            self.ensemble
+                                                .update_audio_format(r.scid, r.audio_format);
 
-                                    // audio frames
-                                    for frame in r.frames {
-                                        let aac_frame = AacpFrame::from_bytes(scid, frame);
-                                        if let Some(ref mut callback) = self.on_aac_segment {
-                                            callback(&aac_frame);
+                                            // audio frames
+                                            for frame in r.frames {
+                                                let aac_frame = AacpFrame::from_bytes(scid, frame);
+                                                if let Some(ref mut callback) = self.on_aac_segment
+                                                {
+                                                    callback(&aac_frame);
+                                                }
+                                            }
+                                        }
+                                        Ok(FeedResult::Buffering) => {}
+                                        Err(err) => {
+                                            log::warn!("Error feeding frame: {}", err);
                                         }
                                     }
                                 }
-                                Ok(FeedResult::Buffering) => {
-                                    continue;
-                                }
-                                Err(err) => {
-                                    log::warn!("Error feeding frame: {}", err);
+                                SubchannelDecoder::Packet(channel) => {
+                                    for (address, data) in channel.decoder.feed(slice_data) {
+                                        let spi = match channel
+                                            .spi
+                                            .iter_mut()
+                                            .find(|(a, _)| *a == address)
+                                        {
+                                            Some((_, spi)) => spi,
+                                            None => {
+                                                if !self.ensemble.is_spi_component(scid, address) {
+                                                    continue;
+                                                }
+                                                log::info!(
+                                                    "SPI: decoding sub-channel {} address {}",
+                                                    scid,
+                                                    address
+                                                );
+                                                channel.spi.push((
+                                                    address,
+                                                    SpiDecoder::new(scid, address),
+                                                ));
+                                                &mut channel.spi.last_mut().unwrap().1
+                                            }
+                                        };
+
+                                        for event in spi.feed(&MscDataGroup::from_bytes(&data)) {
+                                            emit_event(event.into());
+                                        }
+                                    }
                                 }
                             }
                         }

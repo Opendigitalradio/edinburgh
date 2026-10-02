@@ -21,6 +21,7 @@ import Panel from '@/components/ui/Panel.vue'
 import Connection from '@/components/edi/connection/Connection.vue'
 import Ensemble from '@/components/edi/ensemble/Ensemble.vue'
 import ServiceTable from '@/components/edi/ensemble/ServiceTable.vue'
+import Spi from '@/components/edi/spi/Spi.vue'
 import ServiceDetail from '@/components/edi/service-detail/Service.vue'
 import ServiceList from '@/components/edi/service-list/Services.vue'
 
@@ -96,6 +97,11 @@ class EDInburgh {
   updateEnsemble: typeof useEDIStore.prototype.updateEnsemble
   updateDL: typeof useEDIStore.prototype.updateDL
   updateSLS: typeof useEDIStore.prototype.updateSLS
+  updateLogo: typeof useEDIStore.prototype.updateLogo
+  updateSpiStatus: typeof useEDIStore.prototype.updateSpiStatus
+  updateSpiServiceInformation: typeof useEDIStore.prototype.updateSpiServiceInformation
+  updateSpiProgrammeInformation: typeof useEDIStore.prototype.updateSpiProgrammeInformation
+  updateSpiObject: typeof useEDIStore.prototype.updateSpiObject
   selectService: typeof useEDIStore.prototype.selectService
   setAudioFormat: typeof useEDIStore.prototype.setAudioFormat
   setPlayerState: typeof usePlayerStore.prototype.setState
@@ -111,6 +117,11 @@ class EDInburgh {
     updateEnsemble,
     updateDL,
     updateSLS,
+    updateLogo,
+    updateSpiStatus,
+    updateSpiServiceInformation,
+    updateSpiProgrammeInformation,
+    updateSpiObject,
     selectService,
     setAudioFormat,
     setPlayerState,
@@ -122,6 +133,11 @@ class EDInburgh {
     updateEnsemble: typeof useEDIStore.prototype.updateEnsemble
     updateDL: typeof useEDIStore.prototype.updateDL
     updateSLS: typeof useEDIStore.prototype.updateSLS
+    updateLogo: typeof useEDIStore.prototype.updateLogo
+    updateSpiStatus: typeof useEDIStore.prototype.updateSpiStatus
+    updateSpiServiceInformation: typeof useEDIStore.prototype.updateSpiServiceInformation
+    updateSpiProgrammeInformation: typeof useEDIStore.prototype.updateSpiProgrammeInformation
+    updateSpiObject: typeof useEDIStore.prototype.updateSpiObject
     selectService: typeof useEDIStore.prototype.selectService
     setAudioFormat: typeof useEDIStore.prototype.setAudioFormat
     setPlayerState: typeof usePlayerStore.prototype.setState
@@ -136,6 +152,11 @@ class EDInburgh {
     this.updateEnsemble = updateEnsemble
     this.updateDL = updateDL
     this.updateSLS = updateSLS
+    this.updateLogo = updateLogo
+    this.updateSpiStatus = updateSpiStatus
+    this.updateSpiServiceInformation = updateSpiServiceInformation
+    this.updateSpiProgrammeInformation = updateSpiProgrammeInformation
+    this.updateSpiObject = updateSpiObject
     this.selectService = selectService
     this.setAudioFormat = setAudioFormat
     this.setPlayerState = setPlayerState
@@ -166,6 +187,26 @@ class EDInburgh {
 
     edi.addEventListener('dl_object', async (e: CustomEvent) => {
       await this.updateDL(e.detail as Types.DL)
+    })
+
+    edi.addEventListener('spi_logo', async (e: CustomEvent) => {
+      await this.updateLogo(e.detail as Types.SpiLogo)
+    })
+
+    edi.addEventListener('spi_status', async (e: CustomEvent) => {
+      await this.updateSpiStatus(e.detail as Types.SpiCarouselStatus)
+    })
+
+    edi.addEventListener('spi_si', async (e: CustomEvent) => {
+      await this.updateSpiServiceInformation(e.detail as Types.SpiServiceInformation)
+    })
+
+    edi.addEventListener('spi_pi', async (e: CustomEvent) => {
+      await this.updateSpiProgrammeInformation(e.detail as Types.SpiProgrammeInformation)
+    })
+
+    edi.addEventListener('spi_object', async (e: CustomEvent) => {
+      await this.updateSpiObject(e.detail as Types.SpiObject)
     })
 
     edi.addEventListener('aac_segment', async (e: CustomEvent) => {
@@ -603,6 +644,11 @@ const {
   updateEnsemble,
   updateDL,
   updateSLS,
+  updateLogo,
+  updateSpiStatus,
+  updateSpiServiceInformation,
+  updateSpiProgrammeInformation,
+  updateSpiObject,
   selectService,
   setAudioFormat,
   reset: resetStore,
@@ -618,6 +664,11 @@ const edinburgh = new EDInburgh({
   updateEnsemble,
   updateDL,
   updateSLS,
+  updateLogo,
+  updateSpiStatus,
+  updateSpiServiceInformation,
+  updateSpiProgrammeInformation,
+  updateSpiObject,
   selectService,
   setAudioFormat,
   setPlayerState,
@@ -659,14 +710,22 @@ const selectEnsemble = async (conn: { host: string; port: number }) => {
 // const colorMode = computed(() => store.value === 'auto' ? system.value : store.value)
 
 const serviceTableExpanded = useStorage('edi/ensemble/service-table/expanded', false)
+const spiExpanded = useStorage('edi/ensemble/spi/expanded', false)
 const ensembleDiscoveryExpanded = useStorage('edi/ensemble/ensemble-discovery/expanded', false)
 
 const toggleServiceTable = () => {
+  spiExpanded.value = false
   ensembleDiscoveryExpanded.value = false
   serviceTableExpanded.value = !serviceTableExpanded.value
 }
+const toggleSpi = () => {
+  serviceTableExpanded.value = false
+  ensembleDiscoveryExpanded.value = false
+  spiExpanded.value = !spiExpanded.value
+}
 const toggleEnsembleDiscovery = () => {
   serviceTableExpanded.value = false
+  spiExpanded.value = false
   ensembleDiscoveryExpanded.value = !ensembleDiscoveryExpanded.value
 }
 </script>
@@ -691,6 +750,11 @@ const toggleEnsembleDiscovery = () => {
             <span v-if="serviceTableExpanded" class="icon icon--close">⌃</span>
             <span v-else class="icon icon--open">⌄</span>
           </div>
+          <div @click.prevent="toggleSpi()" class="toggle">
+            <span class="label">SPI</span>
+            <span v-if="spiExpanded" class="icon icon--close">⌃</span>
+            <span v-else class="icon icon--open">⌄</span>
+          </div>
           <div @click.prevent="toggleEnsembleDiscovery()" class="toggle">
             <span class="label">Ensemble Discovery</span>
             <span v-if="ensembleDiscoveryExpanded" class="icon icon--close">⌃</span>
@@ -700,6 +764,7 @@ const toggleEnsembleDiscovery = () => {
       </template>
       <template #sub-content>
         <ServiceTable v-if="serviceTableExpanded" @select="(sid) => edinburgh.playService(sid)" />
+        <Spi v-if="spiExpanded" />
         <EnsembleDiscovery v-if="ensembleDiscoveryExpanded" @select="selectEnsemble" />
       </template>
     </Panel>
@@ -754,16 +819,20 @@ main {
 
     .sub-navigation {
       display: flex;
-      gap: 8px;
+      gap: 48px;
       padding: 0 8px;
       border-top: 1px solid hsl(var(--c-fg));
-      justify-content: space-between;
       .toggle {
         display: flex;
         align-items: center;
         gap: 4px;
         height: 24px;
         cursor: pointer;
+
+        // last toggle (ensemble discovery) on the right
+        &:last-child {
+          margin-left: auto;
+        }
 
         > .label {
           font-family: var(--t-family-mono);

@@ -1,4 +1,4 @@
-import { computed, shallowRef, ref } from 'vue'
+import { computed, shallowRef, ref, toRaw, watch } from 'vue'
 import { useStorage } from '@vueuse/core'
 import { useIDBKeyval } from '@vueuse/integrations/useIDBKeyval'
 import { defineStore } from 'pinia'
@@ -27,6 +27,17 @@ export function useSLSCache(sid: number) {
   }
 }
 
+// SPI logo cache: one logo per service, keyed by `${ecc}:${sid}`
+const logoKey = (ecc: number | undefined, sid: number) => `${ecc ?? '-'}:${sid}`
+
+// prefer square logos that scale well in the UI
+const logoRank = (logo: Types.SpiLogo) => {
+  const square = logo.width !== undefined && logo.width === logo.height
+  if (logo.kind === 'logo_unrestricted' && square) return 3 + (logo.width ?? 0) / 10000
+  if (logo.kind === 'logo_colour_square') return 2
+  return 1
+}
+
 export const useEDIStore = defineStore('edi', () => {
   const playerStore = usePlayerStore()
 
@@ -44,6 +55,15 @@ export const useEDIStore = defineStore('edi', () => {
   const dls = ref<Types.DL[]>([])
   const sls = ref<Types.SLS[]>([])
 
+  const logos = ref<Map<string, Types.SpiLogo>>(new Map())
+
+  // SPI carousel
+  const spiStatus = ref<Types.SpiCarouselStatus | null>(null)
+  const spiServiceInformation = ref<Map<string, Types.SpiServiceInformation>>(new Map())
+  const spiProgrammeInformation = ref<Map<string, Types.SpiProgrammeInformation>>(new Map())
+  const spiObjects = ref<Map<number, Types.SpiObject>>(new Map())
+  const logoCache = useIDBKeyval<Record<string, Types.SpiLogo>>('edi:spi:logos', {})
+
   const selectedSid = ref(0)
 
   const services = computed(() => {
@@ -52,20 +72,24 @@ export const useEDIStore = defineStore('edi', () => {
     return ensemble.value.services
       .filter((svc) => svc.label !== undefined)
       .flatMap((svc) =>
-        svc.components.map((comp) => ({
-          sid: svc.sid,
-          scid: comp.scid,
-          label: svc.label,
-          short_label: svc.short_label,
-          language: comp.language,
-          user_apps: comp.user_apps ?? [],
-          subchannel: ensemble.value.subchannels.find((sc) => sc.id === comp.subchannel_id),
-          audioFormat: audioFormats.value.get(comp.scid),
-          dl: dls.value.find((v) => v.scid === comp.scid),
-          sls: sls.value.find((v) => v.scid === comp.scid),
-          isPlaying: svc.sid === selectedSid.value && playerStore.state === 'playing',
-          // isPlaying: playerStore.state === 'playing',
-        })),
+        svc.components
+          // only audio services can be played
+          .filter((comp) => (comp.transport ?? 'stream_audio') === 'stream_audio')
+          .map((comp) => ({
+            sid: svc.sid,
+            scid: comp.scid,
+            label: svc.label,
+            short_label: svc.short_label,
+            language: comp.language,
+            user_apps: comp.user_apps ?? [],
+            subchannel: ensemble.value.subchannels.find((sc) => sc.id === comp.subchannel_id),
+            audioFormat: audioFormats.value.get(comp.scid),
+            dl: dls.value.find((v) => v.scid === comp.scid),
+            sls: sls.value.find((v) => v.scid === comp.scid),
+            logo: logos.value.get(logoKey(ensemble.value.ecc, svc.sid)),
+            isPlaying: svc.sid === selectedSid.value && playerStore.state === 'playing',
+            // isPlaying: playerStore.state === 'playing',
+          })),
       )
       .sort((a, b) => a.label!.localeCompare(b.label!))
   })
@@ -101,6 +125,11 @@ export const useEDIStore = defineStore('edi', () => {
     dls.value = []
     sls.value = []
     selectedSid.value = 0
+    spiStatus.value = null
+    spiServiceInformation.value.clear()
+    spiProgrammeInformation.value.clear()
+    spiObjects.value.forEach((o) => o.url && URL.revokeObjectURL(o.url))
+    spiObjects.value.clear()
   }
 
   const selectService = async (sid: number) => {
@@ -191,6 +220,75 @@ export const useEDIStore = defineStore('edi', () => {
     }
   }
 
+  const setLogo = (logo: Types.SpiLogo) => {
+    const key = logoKey(logo.ecc, logo.sid)
+    const current = logos.value.get(key)
+
+    if (current && (current.md5 === logo.md5 || logoRank(logo) < logoRank(current))) {
+      return false
+    }
+
+    if (current?.url) {
+      URL.revokeObjectURL(current.url)
+    }
+
+    const data = new Uint8Array(logo.data ?? [])
+    const url = URL.createObjectURL(new Blob([data], { type: logo.mimetype }))
+    logos.value.set(key, { ...logo, data, url })
+    return true
+  }
+
+  const updateLogo = async (logo: Types.SpiLogo) => {
+    if (!setLogo(logo)) return
+
+    const key = logoKey(logo.ecc, logo.sid)
+
+    // IndexedDB cannot store reactive proxies: build the cache entry from raw objects
+    // oxlint-disable-next-line @typescript-eslint/no-unused-vars
+    const { url, ...cached } = toRaw(logos.value).get(key)!
+    logoCache.data.value = { ...toRaw(logoCache.data.value), [key]: cached }
+  }
+
+  const logoUrl = (ecc: number | undefined, sid: number) => logos.value.get(logoKey(ecc, sid))?.url
+
+  const updateSpiStatus = async (val: Types.SpiCarouselStatus) => {
+    spiStatus.value = val
+  }
+
+  const updateSpiServiceInformation = async (val: Types.SpiServiceInformation) => {
+    spiServiceInformation.value.set(val.scope_id ?? '-', val)
+  }
+
+  const updateSpiProgrammeInformation = async (val: Types.SpiProgrammeInformation) => {
+    const scope = val.scope?.kind === 'dab' ? `${val.scope.ecc}.${val.scope.sid}` : '-'
+    spiProgrammeInformation.value.set(`${scope}:${val.info.scope_start?.utc ?? '-'}`, val)
+  }
+
+  const updateSpiObject = async (val: Types.SpiObject) => {
+    const current = spiObjects.value.get(val.transport_id)
+    if (current?.url) {
+      URL.revokeObjectURL(current.url)
+    }
+
+    const isImage = ['png', 'jpeg', 'gif'].includes(val.detected)
+    const url =
+      isImage && val.body
+        ? URL.createObjectURL(new Blob([val.body], { type: `image/${val.detected}` }))
+        : undefined
+
+    spiObjects.value.set(val.transport_id, { ...val, url })
+  }
+
+  // show cached logos until the carousel has been received
+  watch(
+    logoCache.isFinished,
+    (finished) => {
+      if (!finished) return
+      Object.values(logoCache.data.value ?? {}).forEach((logo) => setLogo(logo))
+    },
+    { immediate: true },
+  )
+
   return {
     // state
     connected,
@@ -199,6 +297,11 @@ export const useEDIStore = defineStore('edi', () => {
     selectedService,
     selectedSid,
     audioFormats,
+    spiStatus,
+    spiServiceInformation,
+    spiProgrammeInformation,
+    spiObjects,
+    logoUrl,
     // settings
     ediHost,
     ediPort,
@@ -210,5 +313,10 @@ export const useEDIStore = defineStore('edi', () => {
     setAudioFormat,
     updateDL,
     updateSLS,
+    updateLogo,
+    updateSpiStatus,
+    updateSpiServiceInformation,
+    updateSpiProgrammeInformation,
+    updateSpiObject,
   }
 })

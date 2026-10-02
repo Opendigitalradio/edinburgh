@@ -1,4 +1,5 @@
 mod audio;
+mod spi;
 mod tui;
 
 use std::io;
@@ -20,6 +21,7 @@ use shared::dab::{DabSource, Ensemble};
 use shared::edi_frame_extractor::EdiFrameExtractor;
 
 use audio::{AudioDecoder, AudioEvent};
+use spi::dump::SpiDump;
 use tui::{TuiCommand, TuiEvent};
 
 /// EDInburgh
@@ -35,8 +37,8 @@ struct Args {
     scid: Option<u8>,
 
     /// Service ID to select, decimal or HEX [optional]
-    #[arg(long, short = 'S', value_parser = maybe_hex::<u16>, conflicts_with = "scid")]
-    sid: Option<u16>,
+    #[arg(long, short = 'S', value_parser = maybe_hex::<u32>, conflicts_with = "scid")]
+    sid: Option<u32>,
 
     /// Use Jack output. Device name is: cpal_client_out
     #[cfg(all(feature = "jack", target_os = "linux"))]
@@ -46,6 +48,10 @@ struct Args {
     /// Enable TUI
     #[arg(long, short, default_value_t = false)]
     tui: bool,
+
+    /// Dump decoded SPI data (SI / PI as JSON, logos) continuously into an existing directory
+    #[arg(long, value_name = "DIR", value_parser = spi::dump::existing_dir)]
+    spi_dump: Option<std::path::PathBuf>,
 
     /// Verbose logging
     #[arg(long = "verbose", short = 'v')]
@@ -199,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         edi_rx,
         tui_tx.clone(),
         audio_tx.clone(),
+        args.spi_dump.clone().map(SpiDump::new),
     );
 
     tokio::spawn(async move {
@@ -271,6 +278,7 @@ struct DabEventHandler {
     // tui
     tui_tx: UnboundedSender<TuiEvent>,
     audio_tx: UnboundedSender<AudioEvent>,
+    spi_dump: Option<SpiDump>,
 }
 
 // hm - this is kind of verbose. theoretically DabEvents could be consumed directly in TUI
@@ -282,6 +290,7 @@ impl DabEventHandler {
         edi_rx: UnboundedReceiver<DabEvent>,
         tui_tx: UnboundedSender<TuiEvent>,
         audio_tx: UnboundedSender<AudioEvent>,
+        spi_dump: Option<SpiDump>,
     ) -> Self {
         Self {
             edi_rx,
@@ -290,11 +299,16 @@ impl DabEventHandler {
             audio_decoder: None,
             tui_tx,
             audio_tx,
+            spi_dump,
         }
     }
 
     pub async fn run(mut self) {
         while let Some(event) = self.edi_rx.recv().await {
+            if let Some(spi_dump) = &mut self.spi_dump {
+                spi_dump.handle(&event);
+            }
+
             match event {
                 DabEvent::EnsembleUpdated(ensemble) => {
                     if ensemble.complete {
@@ -358,6 +372,55 @@ impl DabEventHandler {
                 }
                 DabEvent::DabStatsUpdated(s) => {
                     if let Err(e) = self.tui_tx.send(TuiEvent::DabStatsUpdated(s)) {
+                        tracing::warn!("Could not send TUI update: {:?}", e);
+                    }
+                }
+                DabEvent::SpiServiceInformationReceived(si) => {
+                    tracing::info!(
+                        "[{:2}] SPI SI {} - {} services",
+                        si.scid,
+                        si.scope_id.as_deref().unwrap_or("-"),
+                        si.info.services.len()
+                    );
+                    for svc in &si.info.services {
+                        let bearers: Vec<String> =
+                            svc.bearers.iter().map(|b| b.to_string()).collect();
+                        tracing::debug!(
+                            "[{:2}] SPI SI   {:<16}  {} logos  {}",
+                            si.scid,
+                            svc.names.medium_name.as_deref().unwrap_or("-"),
+                            svc.multimedia.len(),
+                            bearers.join(" "),
+                        );
+                    }
+                }
+                DabEvent::SpiProgrammeInformationReceived(pi) => {
+                    tracing::info!(
+                        "[{:2}] SPI PI {} - {} programmes",
+                        pi.scid,
+                        pi.scope.as_ref().map(|b| b.to_string()).unwrap_or_default(),
+                        pi.info.programmes.len()
+                    );
+                }
+                DabEvent::SpiServiceLogoReceived(logo) => {
+                    tracing::debug!(
+                        "[--] SPI logo 0x{:04X} {:?} {} - {} bytes",
+                        logo.sid,
+                        logo.kind,
+                        logo.mimetype,
+                        logo.data.len()
+                    );
+                }
+                DabEvent::SpiRawObjectReceived(_) => {}
+                DabEvent::SpiCarouselStatusUpdated(s) => {
+                    tracing::debug!(
+                        "[{:2}] SPI carousel {}/{} objects - {} invalid",
+                        s.scid,
+                        s.received,
+                        s.objects,
+                        s.invalid
+                    );
+                    if let Err(e) = self.tui_tx.send(TuiEvent::SpiCarouselStatusUpdated(s)) {
                         tracing::warn!("Could not send TUI update: {:?}", e);
                     }
                 }

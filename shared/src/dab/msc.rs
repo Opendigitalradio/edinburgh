@@ -199,7 +199,7 @@ impl AacpExctractor {
                 return Err(FeedError::FrameLengtInvalid { l: f_len });
             }
 
-            if (5 * f_len) % 120 != 0 {
+            if !(5 * f_len).is_multiple_of(120) {
                 return Err(FeedError::FrameLengtInvalid { l: f_len });
             }
 

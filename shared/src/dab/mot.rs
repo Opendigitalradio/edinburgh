@@ -1,8 +1,136 @@
-use super::MscDataGroup;
+pub mod carousel;
+
+use super::datagroup::MscDataGroup;
 use crate::dab::bus::{emit_event, DabEvent};
 use md5::compute;
 use serde::Serialize;
 use std::fmt::Write;
+
+// MOT parameter ids (ETSI EN 301 234 clause 6.3, TS 101 499, TS 102 371)
+pub mod param {
+    pub const CONTENT_NAME: u8 = 0x0C;
+    pub const COMPRESSION_TYPE: u8 = 0x11;
+    pub const PROFILE_SUBSET: u8 = 0x21;
+    pub const CA_INFO: u8 = 0x23;
+    // SLS
+    pub const CLICK_THROUGH_URL: u8 = 0x27;
+    pub const ALTERNATIVE_LOCATION_URL: u8 = 0x28;
+    // SPI
+    pub const SCOPE_START: u8 = 0x25;
+    pub const SCOPE_END: u8 = 0x26;
+    pub const SCOPE_ID: u8 = 0x27;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MotParam {
+    pub id: u8,
+    pub data: Vec<u8>,
+}
+
+// MOT header information: header core and header extension (EN 301 234 clause 6)
+// the same structure is used in MOT header mode and in MOT directory entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MotHeaderInfo {
+    pub header_size: usize,
+    pub body_size: usize,
+    pub content_type: u8,
+    pub content_subtype: u16,
+    pub params: Vec<MotParam>,
+    // common parameters
+    pub content_name: Option<String>,
+    pub compressed: bool,
+    pub scrambled: bool,
+}
+
+impl MotHeaderInfo {
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < 7 {
+            return None;
+        }
+
+        // body size: 28 bits, header size: 13 bits
+        let body_size = (u32::from_be_bytes([data[0], data[1], data[2], data[3]]) >> 4) as usize;
+        let header_size = (((data[3] & 0x0F) as usize) << 9)
+            | ((data[4] as usize) << 1)
+            | ((data[5] as usize) >> 7);
+
+        // content type: 6 bits, content subtype: 9 bits
+        let content_type = (data[5] >> 1) & 0x3F;
+        let content_subtype = (((data[5] & 0x01) as u16) << 8) | data[6] as u16;
+
+        if header_size < 7 || header_size > data.len() {
+            return None;
+        }
+
+        let params = parse_params(&data[7..header_size])?;
+
+        let content_name = params
+            .iter()
+            .find(|p| p.id == param::CONTENT_NAME && p.data.len() > 1)
+            // first byte: character set indicator + rfa
+            .map(|p| String::from_utf8_lossy(&p.data[1..]).to_string());
+
+        let compressed = params.iter().any(|p| p.id == param::COMPRESSION_TYPE);
+        let scrambled = params.iter().any(|p| p.id == param::CA_INFO);
+
+        Some(Self {
+            header_size,
+            body_size,
+            content_type,
+            content_subtype,
+            params,
+            content_name,
+            compressed,
+            scrambled,
+        })
+    }
+
+    pub fn param(&self, id: u8) -> Option<&[u8]> {
+        self.params
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.data.as_slice())
+    }
+}
+
+// parse a sequence of MOT parameters (PLI / ParamId / DataField)
+pub fn parse_params(data: &[u8]) -> Option<Vec<MotParam>> {
+    let mut params = Vec::new();
+    let mut n = 0;
+
+    while n < data.len() {
+        let pli = data[n] >> 6;
+        let id = data[n] & 0x3F;
+        n += 1;
+
+        let len = match pli {
+            0 => 0,
+            1 => 1,
+            2 => 4,
+            _ => {
+                let mut len = (*data.get(n)? & 0x7F) as usize;
+                if data[n] & 0x80 != 0 {
+                    n += 1;
+                    len = (len << 8) | *data.get(n)? as usize;
+                }
+                n += 1;
+                len
+            }
+        };
+
+        if n + len > data.len() {
+            return None;
+        }
+
+        params.push(MotParam {
+            id,
+            data: data[n..n + len].to_vec(),
+        });
+        n += len;
+    }
+
+    Some(params)
+}
 
 #[derive(Debug, Serialize)]
 pub struct MotHeader {
@@ -117,160 +245,44 @@ impl MotObject {
     }
 
     pub fn parse_header(&mut self) {
-        // log::debug!("MOT parse header: {} bytes", self.header.len());
-
-        if self.header.len() < 7 {
-            log::warn!("MOT header too short, skipping");
+        let Some(info) = MotHeaderInfo::parse(&self.header) else {
+            log::warn!("[{:>2}] MOT header invalid, skipping", self.scid);
             return;
+        };
+
+        // SLS specific parameters (ETSI TS 101 499)
+        let url = |id| {
+            info.param(id)
+                .filter(|v| v.len() > 1)
+                .map(|v| String::from_utf8_lossy(v).to_string())
+        };
+        self.click_through_url = url(param::CLICK_THROUGH_URL);
+        self.alternative_location_url = url(param::ALTERNATIVE_LOCATION_URL);
+
+        if info.scrambled {
+            log::warn!("MOT CAInfo: scrambled > ignored");
         }
-
-        let data = &self.header;
-
-        // parse header size (12 bits across bytes 3–5) (does not work)
-        let header_size = (((data[3] & 0x0F) as usize) << 9)
-            | ((data[4] as usize) << 1)
-            | ((data[5] as usize) >> 7);
-
-        // parse header size (12 bits: bits 28–39)
-        // let header_size = (((data[3] as usize) & 0x0F) << 8)
-        //     | (data[4] as usize);
-
-        if header_size > data.len() {
-            log::warn!(
-                "MOT header incomplete (expected {}, got {})",
-                header_size,
-                data.len()
-            );
-            return;
-        }
-
-        // parse body size (28 bits across bytes 0–3)
-        let body_size = ((data[0] as usize) << 20)
-            | ((data[1] as usize) << 12)
-            | ((data[2] as usize) << 4)
-            | ((data[3] as usize) >> 4);
-
-        // parse content type (6 bits) and subtype (10 bits)
-        let content_type = (data[5] >> 1) & 0x3F;
-        let content_subtype = (((data[5] & 0x01) as u16) << 8) | data[6] as u16;
-
-        // Update fields
-        self.body_size = Some(body_size);
-        self.content_type = Some(content_type);
-        self.content_subtype = Some(content_subtype);
-
-        // parse header extensions
-        let mut n = 7;
-
-        while n < header_size {
-            let pli = (data[n] >> 6) & 0x03;
-            let param_id = data[n] & 0x3F;
-            n += 1;
-
-            let mut data_field_len = 0;
-
-            match pli {
-                0 => {} // no data field
-                1 => data_field_len = 1,
-                2 => data_field_len = 4,
-                3 => {
-                    if n >= header_size {
-                        log::warn!("MOT header corrupted");
-                        break;
-                    }
-                    let mut len = (data[n] & 0x7F) as usize;
-                    if data[n] & 0x80 != 0 {
-                        n += 1;
-                        if n >= header_size {
-                            log::warn!("MOT header invalid");
-                            break;
-                        }
-                        len = (len << 8) | data[n] as usize;
-                    }
-                    n += 1;
-                    data_field_len = len;
-                }
-                _ => {}
-            }
-
-            log::trace!(
-                "[{:>2}] MOT header: param_id = {:#04x} (PLI = {}) - data_field_len = {} bytes",
-                self.scid,
-                param_id,
-                pli,
-                data_field_len,
-            );
-
-            if n + data_field_len > header_size {
-                log::warn!(
-                    "[{:>2}] MOT header incomplete (expected {}, got {})",
-                    self.scid,
-                    header_size,
-                    data_field_len
-                );
-                break;
-            }
-
-            let field_data = &data[n..n + data_field_len];
-
-            // ContentName (ParamID = 0x0C)
-            if param_id == 0x0C && field_data.len() > 1 {
-                let _charset_id = field_data[0] >> 4; // reserved: field_data[0] & 0x0F
-                let value_bytes = &field_data[1..];
-                let value = String::from_utf8_lossy(value_bytes).to_string();
-                self.content_name = Some(value.clone());
-            }
-
-            // ClickThroughURL (ParamID = 0x27)
-            if param_id == 0x27 && field_data.len() > 1 {
-                let value = String::from_utf8_lossy(field_data).to_string();
-                self.click_through_url = Some(value.clone());
-
-                log::trace!("[{:>2}] MOT header: ClickThroughURL: {} ", self.scid, value);
-            }
-
-            // AlternativeLocationURL (ParamID = 0x28)
-            if param_id == 0x28 && field_data.len() > 1 {
-                let value = String::from_utf8_lossy(field_data).to_string();
-                self.alternative_location_url = Some(value.clone());
-
-                log::trace!(
-                    "[{:>2}] MOT header: AlternativeLocationURL: {} ",
-                    self.scid,
-                    value
-                );
-            }
-
-            // MOT parameter CAInfo > scrambled
-            if param_id == 0x23 {
-                log::warn!("MOT CAInfo: scrambled (PLI = {}) > ignored", pli);
-                break;
-            }
-
-            // MOT parameter CompressionType
-            if param_id == 0x11 {
-                log::warn!("MOT compressed: (PLI = {}) > ignored", pli);
-                break;
-            }
-
-            n += data_field_len;
+        if info.compressed {
+            log::warn!("MOT compressed > ignored");
         }
 
         log::debug!(
             "[{:>2}] MOT header: body_size={}, content_type={}, content_subtype={} - name: {:?}",
             self.scid,
-            body_size,
-            content_type,
-            content_subtype,
-            self.content_name,
+            info.body_size,
+            info.content_type,
+            info.content_subtype,
+            info.content_name,
         );
 
-        match content_type {
-            2 => {}
-            _ => {
-                log::warn!("MOT unknown content type: {}", content_type);
-            }
+        if info.content_type != 2 {
+            log::warn!("MOT unknown content type: {}", info.content_type);
         }
+
+        self.body_size = Some(info.body_size);
+        self.content_type = Some(info.content_type);
+        self.content_subtype = Some(info.content_subtype);
+        self.content_name = info.content_name;
     }
 }
 

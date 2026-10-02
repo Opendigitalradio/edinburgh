@@ -1,11 +1,11 @@
 pub mod dl;
-pub mod mot;
 
 use derive_more::Debug;
 use log;
 
+use super::datagroup::MscDataGroup;
+use super::mot::MotDecoder;
 use dl::DlDecoder;
-use mot::MotDecoder;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum XPadIndicator {
@@ -65,128 +65,6 @@ impl XPadCI {
 
     pub fn is_valid(&self) -> bool {
         self.kind != -1
-    }
-}
-
-#[derive(Debug)]
-pub struct MscDataGroup {
-    pub is_valid: bool,
-    pub extension_flag: bool,
-    pub segment_flag: bool,
-    pub user_access_flag: bool,
-    pub seg_type: u8,
-    pub continuity_index: u8,
-    pub repetition_index: u8,
-    pub extension_field: Option<u16>,
-    pub last_flag: bool,
-    pub segment_num: Option<u16>,
-    pub transport_id_flag: bool,
-    pub length_indicator: u8,
-    pub transport_id: Option<u16>,
-    pub end_user_addr_field: Vec<u8>,
-    #[debug("{} bytes", data_field.len())]
-    pub data_field: Vec<u8>,
-}
-
-impl MscDataGroup {
-    pub fn from_bytes(data: &[u8]) -> Self {
-        let mut dg = MscDataGroup {
-            is_valid: false,
-            extension_flag: false,
-            segment_flag: false,
-            user_access_flag: false,
-            seg_type: 0,
-            continuity_index: 0,
-            repetition_index: 0,
-            extension_field: None,
-            last_flag: false,
-            segment_num: None,
-            transport_id_flag: false,
-            length_indicator: 0,
-            transport_id: None,
-            end_user_addr_field: Vec::new(),
-            data_field: Vec::new(),
-        };
-
-        if data.len() < 2 {
-            return dg; // invalid: too short
-        }
-
-        let mut idx = 0;
-
-        let header = data[idx];
-        idx += 1;
-
-        let crc_flag = header & 0x40 != 0;
-        dg.extension_flag = header & 0x80 != 0;
-        dg.segment_flag = header & 0x20 != 0;
-        dg.user_access_flag = header & 0x10 != 0;
-        dg.seg_type = header & 0x0F;
-
-        let second_byte = data[idx];
-        idx += 1;
-
-        dg.continuity_index = (second_byte >> 4) & 0x0F;
-        dg.repetition_index = second_byte & 0x0F;
-
-        if dg.extension_flag {
-            if data.len() < idx + 2 {
-                return dg;
-            }
-            dg.extension_field = Some(((data[idx] as u16) << 8) | data[idx + 1] as u16);
-            idx += 2;
-        }
-
-        if dg.segment_flag {
-            if data.len() < idx + 2 {
-                return dg;
-            }
-            let high = data[idx] as u16 & 0x7F;
-            let low = data[idx + 1] as u16;
-            dg.last_flag = data[idx] & 0x80 != 0;
-            dg.segment_num = Some((high << 8) | low);
-            idx += 2;
-        }
-
-        if dg.user_access_flag {
-            let byte = data[idx];
-            idx += 1;
-
-            dg.transport_id_flag = byte & 0x10 != 0;
-            dg.length_indicator = byte & 0x0F;
-
-            if dg.transport_id_flag {
-                if data.len() < idx + 2 {
-                    return dg;
-                }
-                dg.transport_id = Some(((data[idx] as u16) << 8) | data[idx + 1] as u16);
-                idx += 2;
-            }
-
-            let transport_id_len = if dg.transport_id_flag { 2 } else { 0 };
-            let address_len = (dg.length_indicator as usize).saturating_sub(transport_id_len);
-
-            if address_len > 0 && data.len() >= idx + address_len {
-                dg.end_user_addr_field = data[idx..idx + address_len].to_vec();
-                idx += address_len;
-            }
-        }
-
-        // at this point, idx is at the start of the data field
-        let crc_len = if crc_flag { 2 } else { 0 };
-        if data.len() >= idx + crc_len {
-            let data_field_len = data.len() - idx - crc_len;
-
-            // should we remove first 2 bytes of data first?
-            //       they contain segmentation metadata.
-
-            dg.data_field = data[idx..idx + data_field_len].to_vec();
-        } else {
-            log::warn!("MscDataGroup: Not enough data for data field");
-        }
-
-        dg.is_valid = true; // this should be checked ;)
-        dg
     }
 }
 

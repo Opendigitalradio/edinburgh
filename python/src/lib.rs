@@ -105,6 +105,12 @@ impl DabEventHandler {
                 DabEvent::DlObjectReceived(d) => {
                     println!("DL Object received: {:?}", d);
                 }
+                DabEvent::SpiServiceInformationReceived(si) => {
+                    println!("SPI SI received: {:?}", si);
+                }
+                DabEvent::SpiServiceLogoReceived(logo) => {
+                    println!("SPI logo received: {:?}", logo);
+                }
                 _ => (),
             }
         }

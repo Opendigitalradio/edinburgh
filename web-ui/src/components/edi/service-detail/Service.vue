@@ -36,7 +36,10 @@ defineProps<{ level: Types.Level }>()
     -->
     <div class="info">
       <div class="info-section svc">
-        <h2 class="label">{{ service?.label ?? '-' }}</h2>
+        <h2 class="label">
+          <img v-if="service.logo?.url" :src="service.logo.url" alt="" class="logo" />
+          <span>{{ service?.label ?? '-' }}</span>
+        </h2>
         <div>
           <span>{{ service?.short_label ?? '-' }}</span>
           <span v-if="service?.short_label">&nbsp;•&nbsp;</span>
@@ -133,8 +136,17 @@ defineProps<{ level: Types.Level }>()
     .svc {
       margin-bottom: 4px;
       > .label {
+        display: flex;
+        align-items: center;
+        gap: 12px;
         margin-bottom: 8px;
         font-size: 1.25rem;
+
+        > .logo {
+          width: 48px;
+          height: 48px;
+          object-fit: contain;
+        }
       }
     }
     > .format {
