@@ -75,6 +75,10 @@ interface Analyser {
   r: AnalyserNode
 }
 
+// what the decoder is configured from - a new bitrate alone needs no reconfiguration
+const decoderConfigKey = (f?: Types.AudioFormat) =>
+  f ? `${f.codec} ${f.samplerate} kHz [${new Uint8Array(f.asc).join(',')}]` : undefined
+
 class EDInburgh {
   edi: EDI
   ws: WebSocket | null = null
@@ -86,6 +90,7 @@ class EDInburgh {
   useFAAD2Decoder: boolean = true
   analyser: Analyser | null = null
   analyserReading = false
+  lastDecoderRecovery = 0
 
   // faad decoder
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -251,13 +256,25 @@ class EDInburgh {
 
     this.edi = edi
 
-    // Watch for selected SID changes
+    // Watch for selected service and audio format changes
     watch(
-      () => this.selectedService.value?.scid,
-      async (newScid, oldScid) => {
-        if (newScid !== oldScid) {
+      [
+        () => this.selectedService.value?.scid,
+        () => decoderConfigKey(this.selectedService.value?.audioFormat),
+      ],
+      async ([newScid, newConfig], [oldScid, oldConfig] = []) => {
+        if (newScid === undefined && oldScid !== undefined) {
+          // the selected service left the ensemble
+          await this.fadeOut(0.1)
+          await this.stopService()
+        } else if (newScid !== oldScid) {
           await this.resetAudioDecoder(this.selectedService.value?.audioFormat)
           await this.startAnalyser()
+          await this.fadeIn(0.2)
+        } else if (newConfig && newConfig !== oldConfig) {
+          // encoder configuration changed (or the format was not known when selecting)
+          console.info('EDInburgh: audio format changed', oldConfig, '->', newConfig)
+          await this.resetAudioDecoder(this.selectedService.value!.audioFormat!)
           await this.fadeIn(0.2)
         }
         // this.decodeAudio = true
@@ -413,23 +430,7 @@ class EDInburgh {
 
     gainFadeNode.connect(audioContext.destination)
 
-    let decoder: FAAD2Decoder | AudioDecoder | null = null
-
-    if (this.useFAAD2Decoder) {
-      decoder = new FAAD2Decoder({
-        output: (audioData) => {
-          this.playDecodedAudio(audioData)
-        },
-        error: (e) => console.error('Decoder error:', e),
-      })
-    } else {
-      decoder = new AudioDecoder({
-        output: (audioData) => {
-          this.playDecodedAudio(audioData)
-        },
-        error: (e) => console.error('Decoder error:', e),
-      })
-    }
+    const decoder = this.createDecoder()
 
     this.audioContext = audioContext
     this.workletNode = workletNode
@@ -441,7 +442,30 @@ class EDInburgh {
       r: analyserR,
     }
   }
-  async resetAudioDecoder(audioFormat: Types.AudioFormat): Promise<void> {
+  createDecoder(): FAAD2Decoder | AudioDecoder {
+    const init = {
+      output: (audioData: AudioData) => {
+        this.playDecodedAudio(audioData)
+      },
+      error: (e: DOMException) => this.recoverDecoder(e),
+    }
+    return this.useFAAD2Decoder ? new FAAD2Decoder(init) : new AudioDecoder(init)
+  }
+
+  // decoder errors: reconfigure from the current audio format, at most every 2 seconds
+  async recoverDecoder(err: unknown): Promise<void> {
+    console.error('Decoder error:', err)
+
+    const audioFormat = this.selectedService.value?.audioFormat
+    if (!this.decodeAudio || !audioFormat || Date.now() - this.lastDecoderRecovery < 2000) {
+      return
+    }
+
+    this.lastDecoderRecovery = Date.now()
+    await this.resetAudioDecoder(audioFormat)
+  }
+
+  async resetAudioDecoder(audioFormat?: Types.AudioFormat): Promise<void> {
     console.log('EDInburgh: resetAudioDecoder', audioFormat)
 
     if (!this.decoder) {
@@ -455,6 +479,11 @@ class EDInburgh {
     }
 
     this.setPlayerState('stopped')
+
+    // a WebCodecs decoder is closed after an error and cannot be reused
+    if ('state' in this.decoder && this.decoder.state === 'closed') {
+      this.decoder = this.createDecoder()
+    }
 
     this.decoder.reset()
 
@@ -506,10 +535,9 @@ class EDInburgh {
     })
 
     try {
-      this.decoder.decode(chunk)
+      await this.decoder.decode(chunk)
     } catch (err) {
-      console.warn('Decoder error:', err)
-      // await this.resetAudioDecoder()
+      await this.recoverDecoder(err)
     }
   }
 

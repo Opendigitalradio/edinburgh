@@ -22,6 +22,13 @@ pub struct Fig0 {
     ext: u8,
 }
 
+impl Fig0 {
+    /// C/N flag of MCI FIGs: the FIG describes the next configuration, not the current one
+    pub fn next_config(&self) -> bool {
+        self.cn
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Fig1 {
     charset: u8,
@@ -39,6 +46,8 @@ pub struct Fig0_0 {
 impl Fig0_0 {
     // FIG 0/0 - Ensemble information (MCI)
     // EID and alarm flag only
+    // TODO: parse change flags + occurrence change (CIF count of a multiplex reconfiguration).
+    //       could switch the ensemble at the exact CIF instead of waiting for entries to time out.
     pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
         if data.len() < 4 {
             return Err(FigError::InvalidSize { l: data.len() });
@@ -58,7 +67,7 @@ impl Fig0_0 {
 
 #[derive(Debug, Serialize)]
 pub struct Fig0_1 {
-    base: Fig0,
+    pub base: Fig0,
     pub subchannels: Vec<Subchannel>,
 }
 
@@ -136,7 +145,7 @@ impl Fig0_1 {
 
 #[derive(Debug, Serialize)]
 pub struct Fig0_2 {
-    base: Fig0,
+    pub base: Fig0,
     pub services: Vec<ServiceComponent>,
 }
 
@@ -221,7 +230,7 @@ impl Fig0_2 {
 
 #[derive(Debug, Serialize)]
 pub struct Fig0_3 {
-    base: Fig0,
+    pub base: Fig0,
     pub components: Vec<PacketComponent>,
 }
 
@@ -283,7 +292,7 @@ impl Fig0_3 {
 
 #[derive(Debug, Serialize)]
 pub struct Fig0_8 {
-    base: Fig0,
+    pub base: Fig0,
     pub components: Vec<GlobalComponent>,
 }
 

@@ -58,6 +58,7 @@ struct PacketChannel {
 #[derive(Debug)]
 pub struct DabSubchannel {
     scid: u8,
+    transport: Transport,
     decoder: SubchannelDecoder,
 }
 
@@ -76,7 +77,11 @@ impl DabSubchannel {
             // stream mode data is not decoded
             Transport::StreamData => return None,
         };
-        Some(DabSubchannel { scid, decoder })
+        Some(DabSubchannel {
+            scid,
+            transport,
+            decoder,
+        })
     }
 }
 
@@ -153,6 +158,7 @@ impl DabSource {
                     match tag {
                         Tag::Deti(tag) => {
                             if self.ensemble.feed(tag).await {
+                                self.remove_stale_subchannels();
                                 if let Some(ref mut callback) = self.on_ensemble_update {
                                     callback(&self.ensemble);
                                 }
@@ -188,8 +194,10 @@ impl DabSource {
                                     match extractor.feed(slice_data, slice_len).await {
                                         Ok(FeedResult::Complete(r)) => {
                                             // "inject" audio format into ensemble
-                                            self.ensemble
-                                                .update_audio_format(r.scid, r.audio_format);
+                                            if r.audio_format.is_some() {
+                                                self.ensemble
+                                                    .update_audio_format(r.scid, r.audio_format);
+                                            }
 
                                             // audio frames
                                             for frame in r.frames {
@@ -257,6 +265,27 @@ impl DabSource {
             }
             Err(err) => {
                 log::warn!("Error decoding frame: {:?}", err);
+            }
+        }
+    }
+
+    // drop decoders of sub-channels that left the ensemble or now carry something else
+    fn remove_stale_subchannels(&mut self) {
+        let ensemble = &self.ensemble;
+
+        self.subchannels.retain(|sc| {
+            let keep = ensemble.subchannel_transport(sc.scid) == Some(sc.transport);
+            if !keep {
+                log::info!("DabSource: sub-channel {} removed", sc.scid);
+            }
+            keep
+        });
+
+        for sc in &mut self.subchannels {
+            if let SubchannelDecoder::Packet(channel) = &mut sc.decoder {
+                channel
+                    .spi
+                    .retain(|(address, _)| ensemble.is_spi_component(sc.scid, *address));
             }
         }
     }

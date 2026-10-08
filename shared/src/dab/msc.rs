@@ -172,9 +172,6 @@ impl PadStats {
 
 #[derive(Debug, Error)]
 pub enum FeedError {
-    #[error("Frame length mismatch: {l1} != {l2}")]
-    FrameLengtMismatch { l1: usize, l2: usize },
-
     #[error("Frame length invalid: {l}")]
     FrameLengtInvalid { l: usize },
 }
@@ -197,6 +194,8 @@ pub struct AacpExctractor {
     au_count: usize,
     au_start: Vec<usize>,
     audio_format: Option<AudioFormat>,
+    // format bits of the superframe header the audio format was detected from
+    format_header: u8,
     au_frames: Vec<Vec<u8>>,
     pad_decoder: PadDecoder,
     pad_stats: PadStats,
@@ -216,6 +215,7 @@ impl AacpExctractor {
             au_count: 0,
             au_start: vec![0; 7],
             audio_format: None,
+            format_header: 0,
             au_frames: Vec::new(),
             pad_decoder: PadDecoder::new(scid),
             pad_stats: PadStats::new(scid),
@@ -225,14 +225,18 @@ impl AacpExctractor {
     pub async fn feed(&mut self, data: &[u8], f_len: usize) -> Result<FeedResult, FeedError> {
         self.au_frames.clear();
 
-        if self.f_len != 0 {
-            if self.f_len != f_len {
-                return Err(FeedError::FrameLengtMismatch {
-                    l1: f_len,
-                    l2: self.f_len,
-                });
-            }
-        } else {
+        // the sub-channel size changed (e.g. new bitrate): start over and detect the format again
+        if self.f_len != 0 && self.f_len != f_len {
+            log::info!(
+                "AD: frame length changed {} -> {} - SCID: {}",
+                self.f_len,
+                f_len,
+                self.scid
+            );
+            self.restart();
+        }
+
+        if self.f_len == 0 {
             if f_len < 10 {
                 return Err(FeedError::FrameLengtInvalid { l: f_len });
             }
@@ -279,17 +283,6 @@ impl AacpExctractor {
 
         if self.f_sync > 0 {
             self.f_sync = 0;
-        }
-
-        if self.audio_format.is_none() && self.sf_buff.len() >= 11 {
-            match AudioFormat::from_bytes(&self.sf_buff, self.sf_len) {
-                Ok(af) => {
-                    self.audio_format = Some(af);
-                }
-                Err(err) => {
-                    log::warn!("Format error - SCID: {} - {:?}", self.scid, err);
-                }
-            }
         }
 
         // bytes of this superframe attributed to audio / PAD - the rest is framing
@@ -358,6 +351,41 @@ impl AacpExctractor {
 
         Ok(FeedResult::Complete(result))
     }
+    // forget the stream layout - it is detected again from the next frames
+    fn restart(&mut self) {
+        self.f_len = 0;
+        self.f_count = 0;
+        self.f_sync = 0;
+        self.sf_len = 0;
+        self.au_count = 0;
+        self.audio_format = None;
+    }
+
+    // (re-)detect the audio format from the superframe header. the header is protected by
+    // the fire code, so a change of the format bits (DAC rate, SBR, channel mode, PS) means
+    // the encoder configuration changed.
+    fn update_audio_format(&mut self) {
+        let header = self.sf_buff[2] & 0x78;
+
+        if self.audio_format.is_some() && self.format_header == header {
+            return;
+        }
+
+        match AudioFormat::from_bytes(&self.sf_buff, self.sf_len) {
+            Ok(af) => {
+                if self.audio_format.is_some() {
+                    log::info!("AD: audio format changed - SCID: {} - {}", self.scid, af);
+                }
+                self.audio_format = Some(af);
+                self.format_header = header;
+            }
+            Err(err) => {
+                log::warn!("Format error - SCID: {} - {:?}", self.scid, err);
+                self.audio_format = None;
+            }
+        }
+    }
+
     fn re_sync(&mut self) -> bool {
         let crc_stored = u16::from_be_bytes([self.sf_buff[0], self.sf_buff[1]]);
         let crc_calculated = utils::calc_crc_fire_code(&self.sf_buff[2..11]);
@@ -366,9 +394,11 @@ impl AacpExctractor {
             return false;
         }
 
-        // abort processing if no audio format is set
+        self.update_audio_format();
+
+        // no AUs to extract until the audio format is known
         if self.audio_format.is_none() {
-            // log::debug!("AD: no audio format yet");
+            self.au_count = 0;
             return true;
         }
 
@@ -448,5 +478,89 @@ impl AacpExctractor {
         let pad = PadResult::new(fpad_data.to_vec(), xpad_data.to_vec(), pad_start + pad_len);
 
         Some(pad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::{calc_crc16_ccitt, calc_crc_fire_code};
+    use futures::executor::block_on;
+
+    // DAB+ superframe with `au_count` empty AUs (no PAD) and a valid header / AU CRCs
+    fn superframe(f_len: usize, header: u8, au_count: usize, first_au: usize) -> Vec<u8> {
+        let sf_len = 5 * f_len;
+        let end = sf_len / 120 * 110;
+        let au_len = (end - first_au) / au_count;
+        let starts: Vec<usize> = (0..au_count)
+            .map(|i| first_au + i * au_len)
+            .chain([end])
+            .collect();
+
+        let mut sf = vec![0u8; sf_len];
+        sf[2] = header;
+
+        // AU start 1.. as 12 bit values from byte 3
+        for (k, start) in starts[1..au_count].iter().enumerate() {
+            for bit in 0..12 {
+                if start & (1 << (11 - bit)) != 0 {
+                    let pos = 24 + 12 * k + bit;
+                    sf[pos / 8] |= 0x80 >> (pos % 8);
+                }
+            }
+        }
+
+        let crc = calc_crc_fire_code(&sf[2..11]);
+        sf[0..2].copy_from_slice(&crc.to_be_bytes());
+
+        for w in starts.windows(2) {
+            let crc = calc_crc16_ccitt(&sf[w[0]..w[1] - 2]);
+            sf[w[1] - 2..w[1]].copy_from_slice(&crc.to_be_bytes());
+        }
+
+        sf
+    }
+
+    // feed the 5 logical frames of a superframe, returns the last result
+    fn feed(ex: &mut AacpExctractor, sf: &[u8]) -> Option<AacpResult> {
+        let f_len = sf.len() / 5;
+        let mut result = None;
+        for frame in sf.chunks(f_len) {
+            if let Ok(FeedResult::Complete(r)) = block_on(ex.feed(frame, f_len)) {
+                result = Some(r);
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn redetects_format_on_bitrate_change() {
+        let mut ex = AacpExctractor::new(1);
+
+        // 48 kHz HE-AAC (3 AUs) @ 16 kbit/s
+        let r = feed(&mut ex, &superframe(48, 0x60, 3, 6)).unwrap();
+        let af = r.audio_format.unwrap();
+        assert_eq!((af.codec.as_str(), af.bitrate), ("HE-AAC", 16));
+        assert_eq!(r.frames.len(), 3);
+
+        // 48 kHz AAC-LC (6 AUs) @ 48 kbit/s: larger sub-channel
+        let r = feed(&mut ex, &superframe(144, 0x40, 6, 11)).unwrap();
+        let af = r.audio_format.unwrap();
+        assert_eq!((af.codec.as_str(), af.bitrate), ("AAC-LC", 48));
+        assert_eq!(r.frames.len(), 6);
+    }
+
+    #[test]
+    fn redetects_format_on_codec_change() {
+        let mut ex = AacpExctractor::new(1);
+
+        let r = feed(&mut ex, &superframe(72, 0x40, 6, 11)).unwrap();
+        assert_eq!(r.audio_format.unwrap().codec, "AAC-LC");
+
+        // same sub-channel size, encoder switched to HE-AAC v2
+        let r = feed(&mut ex, &superframe(72, 0x68, 3, 6)).unwrap();
+        let af = r.audio_format.unwrap();
+        assert_eq!((af.codec.as_str(), af.au_count), ("HE-AAC-v2", 3));
+        assert_eq!(r.frames.len(), 3);
     }
 }

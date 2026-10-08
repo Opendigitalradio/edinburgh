@@ -7,6 +7,11 @@ use super::frame::DetiTag;
 use super::msc::AudioFormat;
 use super::tables;
 
+/// entries no longer announced in the FIC are removed after this many frames (2 s at 24 ms)
+const ENTRY_TIMEOUT_FRAMES: u64 = 2000 / 24;
+/// how often expired entries are removed (40 frames = 960 ms)
+const SWEEP_INTERVAL_FRAMES: u64 = 40;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Subchannel {
     pub id: u8,
@@ -14,6 +19,9 @@ pub struct Subchannel {
     pub size: Option<usize>,
     pub pl: Option<String>,
     pub bitrate: Option<usize>,
+    // frame in which the sub-channel was last announced (FIG 0/1)
+    #[serde(skip)]
+    last_seen: u64,
 }
 
 /// Transport mechanism of a service component (FIG 0/2 TMId)
@@ -35,6 +43,14 @@ pub struct PacketInfo {
     pub data_groups: bool,
 }
 
+/// FIG 0/3 entry, kept until FIG 0/2 announces the component
+#[derive(Debug, Clone)]
+struct PacketEntry {
+    subchid: u8,
+    info: PacketInfo,
+    last_seen: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ServiceComponent {
     /// SubChId of the sub-channel carrying the component
@@ -51,10 +67,13 @@ pub struct ServiceComponent {
     pub user_apps: Vec<tables::UserApplication>,
     // is this a good idea?
     pub audio_format: Option<AudioFormat>,
+    // frame in which the component was last announced (FIG 0/2)
+    #[serde(skip)]
+    last_seen: u64,
 }
 
 impl ServiceComponent {
-    fn new(scid: u8, transport: Transport, primary: bool, ty: Option<u8>) -> Self {
+    fn new(scid: u8, transport: Transport, primary: bool, ty: Option<u8>, frame: u64) -> Self {
         Self {
             scid,
             transport,
@@ -66,6 +85,7 @@ impl ServiceComponent {
             subchannel_id: Some(scid),
             user_apps: Vec::new(),
             audio_format: None,
+            last_seen: frame,
         }
     }
 }
@@ -90,7 +110,10 @@ pub struct Ensemble {
     pub complete: bool,
     // FIG 0/3 by SCId - needed to place packet mode components announced in FIG 0/2
     #[serde(skip)]
-    packet_components: Vec<(u8, PacketInfo)>,
+    packet_components: Vec<PacketEntry>,
+    // frames (24 ms) fed so far - time base for removing entries that left the multiplex
+    #[serde(skip)]
+    frame: u64,
 }
 
 impl Default for Ensemble {
@@ -123,13 +146,22 @@ impl Ensemble {
             subchannels: Vec::new(),
             complete: false,
             packet_components: Vec::new(),
+            frame: 0,
         }
     }
 
     pub async fn feed(&mut self, tag: &DetiTag) -> bool {
         let mut updated = false;
 
+        self.frame += 1;
+        let frame = self.frame;
+
         for fig in &tag.figs {
+            // MCI for the next configuration (multiplex reconfiguration) - not valid yet
+            if Self::is_next_config(fig) {
+                continue;
+            }
+
             match fig {
                 Fig::F0_0(fig) => {
                     updated |= self.eid.replace(fig.eid) != Some(fig.eid);
@@ -141,6 +173,7 @@ impl Ensemble {
 
                         match existing_sc {
                             Some(existing_sc) => {
+                                existing_sc.last_seen = frame;
                                 updated |= existing_sc.start.replace(sc.start) != Some(sc.start);
                                 updated |= existing_sc.size.replace(sc.size.unwrap_or_default())
                                     != sc.size;
@@ -159,6 +192,7 @@ impl Ensemble {
                                     size: sc.size,
                                     pl: sc.pl.clone(),
                                     bitrate: sc.bitrate,
+                                    last_seen: frame,
                                 });
                                 updated = true;
                             }
@@ -167,7 +201,7 @@ impl Ensemble {
                 }
                 Fig::F0_2(fig) => {
                     for entry in &fig.services {
-                        updated |= self.add_component(entry);
+                        updated |= self.add_component(entry, frame);
                     }
                 }
                 Fig::F0_3(fig) => {
@@ -179,13 +213,18 @@ impl Ensemble {
                             data_groups: !pc.dg_flag,
                         };
 
+                        let entry = PacketEntry {
+                            subchid: pc.subchid,
+                            info: info.clone(),
+                            last_seen: frame,
+                        };
                         match self
                             .packet_components
                             .iter_mut()
-                            .find(|(_, p)| p.scid == pc.scid)
+                            .find(|p| p.info.scid == pc.scid)
                         {
-                            Some(existing) => *existing = (pc.subchid, info.clone()),
-                            None => self.packet_components.push((pc.subchid, info.clone())),
+                            Some(existing) => *existing = entry,
+                            None => self.packet_components.push(entry),
                         }
 
                         // update already known components
@@ -292,6 +331,10 @@ impl Ensemble {
             }
         }
 
+        if frame.is_multiple_of(SWEEP_INTERVAL_FRAMES) {
+            updated |= self.remove_expired();
+        }
+
         if updated {
             // "completeness" means for the moment:
             // - EID and label present
@@ -310,6 +353,53 @@ impl Ensemble {
         }
 
         updated
+    }
+
+    fn is_next_config(fig: &Fig) -> bool {
+        match fig {
+            Fig::F0_1(f) => f.base.next_config(),
+            Fig::F0_2(f) => f.base.next_config(),
+            Fig::F0_3(f) => f.base.next_config(),
+            Fig::F0_8(f) => f.base.next_config(),
+            _ => false,
+        }
+    }
+
+    // remove sub-channels, components and services that are no longer announced.
+    // returns true if the ensemble changed.
+    fn remove_expired(&mut self) -> bool {
+        let Some(oldest) = self.frame.checked_sub(ENTRY_TIMEOUT_FRAMES) else {
+            return false;
+        };
+
+        let subchannels = self.subchannels.len();
+        let components = self.components().count();
+
+        self.subchannels.retain(|sc| sc.last_seen >= oldest);
+        self.packet_components.retain(|p| p.last_seen >= oldest);
+        for service in &mut self.services {
+            service.components.retain(|c| c.last_seen >= oldest);
+        }
+        self.services.retain(|s| {
+            let alive = !s.components.is_empty();
+            if !alive {
+                log::info!("Ensemble: service 0x{:04X} removed", s.sid);
+            }
+            alive
+        });
+
+        let removed_subchannels = subchannels - self.subchannels.len();
+        let removed_components = components - self.components().count();
+
+        if removed_subchannels + removed_components > 0 {
+            log::info!(
+                "Ensemble: removed {} sub-channels, {} components",
+                removed_subchannels,
+                removed_components
+            );
+        }
+
+        removed_subchannels + removed_components > 0
     }
 
     fn components(&self) -> impl Iterator<Item = &ServiceComponent> {
@@ -341,7 +431,7 @@ impl Ensemble {
     }
 
     // add a component announced in FIG 0/2. returns true if the ensemble changed.
-    fn add_component(&mut self, entry: &super::fic::ServiceComponent) -> bool {
+    fn add_component(&mut self, entry: &super::fic::ServiceComponent, frame: u64) -> bool {
         let component = match (entry.tmid, entry.subchid, entry.packet_scid) {
             (0 | 1, Some(subchid), _) => {
                 let transport = if entry.tmid == 0 {
@@ -349,22 +439,21 @@ impl Ensemble {
                 } else {
                     Transport::StreamData
                 };
-                ServiceComponent::new(subchid, transport, entry.primary, entry.ty)
+                ServiceComponent::new(subchid, transport, entry.primary, entry.ty, frame)
             }
             (3, _, Some(scid)) => {
                 // the sub-channel is only known once FIG 0/3 has been received
-                let Some((subchid, info)) =
-                    self.packet_components.iter().find(|(_, p)| p.scid == scid)
-                else {
+                let Some(p) = self.packet_components.iter().find(|p| p.info.scid == scid) else {
                     return false;
                 };
                 let mut c = ServiceComponent::new(
-                    *subchid,
+                    p.subchid,
                     Transport::PacketData,
                     entry.primary,
-                    Some(info.dscty),
+                    Some(p.info.dscty),
+                    frame,
                 );
-                c.packet = Some(info.clone());
+                c.packet = Some(p.info.clone());
                 c
             }
             _ => return false,
@@ -378,7 +467,8 @@ impl Ensemble {
 
         match self.services.iter_mut().find(|s| s.sid == entry.sid) {
             Some(service) => {
-                if service.components.iter().any(same) {
+                if let Some(existing) = service.components.iter_mut().find(|c| same(c)) {
+                    existing.last_seen = frame;
                     return false;
                 }
                 service.components.push(component);
@@ -426,6 +516,7 @@ impl Ensemble {
         self.services.clear();
         self.subchannels.clear();
         self.packet_components.clear();
+        self.frame = 0;
     }
 }
 
@@ -518,5 +609,40 @@ mod tests {
             vec![tables::UserApplication::Sls]
         );
         assert!(svc.components[1].user_apps.is_empty());
+    }
+
+    #[test]
+    fn removes_entries_no_longer_announced() {
+        let mut e = Ensemble::new();
+        // service A: SubChId 1, service B: SubChId 3
+        let a = || fib(0, &["01040006", "024f32013f06"]);
+        let b = || fib(0, &["010c0006", "024f33013f0e"]);
+
+        feed(&mut e, a());
+        feed(&mut e, b());
+        assert_eq!(e.services.len(), 2);
+
+        // only A is announced from now on
+        while e.frame < 2 + ENTRY_TIMEOUT_FRAMES {
+            feed(&mut e, a());
+        }
+        assert_eq!(e.services.len(), 2);
+
+        while e.frame < 3 * SWEEP_INTERVAL_FRAMES {
+            feed(&mut e, a());
+        }
+        assert_eq!(e.services.len(), 1);
+        assert_eq!(e.services[0].sid, 0x4F32);
+        assert_eq!(e.subchannels.len(), 1);
+        assert_eq!(e.subchannels[0].id, 1);
+    }
+
+    #[test]
+    fn ignores_next_configuration() {
+        let mut e = Ensemble::new();
+        // FIG 0/1 + 0/2 with the C/N flag set
+        feed(&mut e, fib(0, &["81040006", "824f32013f06"]));
+        assert!(e.services.is_empty());
+        assert!(e.subchannels.is_empty());
     }
 }

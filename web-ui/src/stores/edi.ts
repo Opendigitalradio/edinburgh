@@ -38,6 +38,10 @@ const logoRank = (logo: Types.SpiLogo) => {
   return 1
 }
 
+// identity of an audio format (bitrate included)
+export const audioFormatKey = (f: Types.AudioFormat) =>
+  `${f.codec} ${f.samplerate} kHz ${f.channels} ch @ ${f.bitrate} [${new Uint8Array(f.asc).join(',')}]`
+
 export const useEDIStore = defineStore('edi', () => {
   const playerStore = usePlayerStore()
 
@@ -151,6 +155,27 @@ export const useEDIStore = defineStore('edi', () => {
     console.debug('STORE: updateEnsemble', val)
     ensemble.value = val
 
+    // drop data of sub-channels that left the ensemble
+    const subchannels = new Set(val.services.flatMap((svc) => svc.components.map((c) => c.scid)))
+    const stale = (scid: number) => !subchannels.has(scid)
+
+    ;[...audioFormats.value.keys()].filter(stale).forEach((scid) => audioFormats.value.delete(scid))
+    ;[...slsProgress.value.keys()].filter(stale).forEach((scid) => slsProgress.value.delete(scid))
+    ;[...padStats.value.keys()].filter(stale).forEach((scid) => padStats.value.delete(scid))
+    if (dls.value.some((v) => stale(v.scid))) {
+      dls.value = dls.value.filter((v) => !stale(v.scid))
+    }
+    if (sls.value.some((v) => stale(v.scid))) {
+      sls.value.filter((v) => stale(v.scid) && v.url).forEach((v) => URL.revokeObjectURL(v.url!))
+      sls.value = sls.value.filter((v) => !stale(v.scid))
+    }
+
+    // the selected service left the ensemble: playback stops
+    if (selectedSid.value && !val.services.some((svc) => svc.sid === selectedSid.value)) {
+      console.info('STORE: selected service removed', selectedSid.value)
+      selectedSid.value = 0
+    }
+
     // read SLS cache NOTE: not working... SIDs are messed up i think..
     /*
     ensemble.value.services.filter((svc) => svc.sid !== undefined).forEach((svc) => {
@@ -164,10 +189,12 @@ export const useEDIStore = defineStore('edi', () => {
     */
   }
 
-  const setAudioFormat = async (scid: number, val: Types.AudioFormat) => {
+  const setAudioFormat = async (scid: number, val?: Types.AudioFormat | null) => {
     // console.debug('STORE: setAudioFormat', scid, val)
-    // NOTE: i assume this does not change (at least not in the same session)
-    if (!audioFormats.value.has(scid)) {
+    if (!val) return
+    // the encoder configuration can change: only update on a change, as this runs for every segment
+    const current = audioFormats.value.get(scid)
+    if (!current || audioFormatKey(current) !== audioFormatKey(val)) {
       audioFormats.value.set(scid, val)
     }
   }
