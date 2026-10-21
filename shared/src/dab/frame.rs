@@ -144,6 +144,8 @@ pub struct DmyTag();
 #[derive(Debug, Serialize)]
 pub struct DetiTag {
     // DAB ETI(LI) Management
+    /// CIF count (modulo 5 000) of the ETI frame - DLFC from FCTH / FCT
+    pub cif_count: u16,
     pub atstf: Vec<u8>,
     pub figs: Vec<Fig>,
     pub rfudf: Vec<u8>,
@@ -162,6 +164,8 @@ impl DetiTag {
         let has_atstf = (value[0] & 0x80) != 0;
         let has_ficf = (value[0] & 0x40) != 0;
         let has_rfudf = (value[0] & 0x20) != 0;
+
+        let cif_count = (value[0] & 0x1F) as u16 * 250 + value[1] as u16;
 
         let _stat = value[2];
         let mid = value[3] >> 6;
@@ -207,7 +211,12 @@ impl DetiTag {
             }
         }
 
-        Ok(Self { atstf, figs, rfudf })
+        Ok(Self {
+            cif_count,
+            atstf,
+            figs,
+            rfudf,
+        })
     }
 }
 

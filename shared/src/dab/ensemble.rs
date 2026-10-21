@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::fmt;
 
 use super::bus::{emit_event, DabEvent};
-use super::fic::Fig;
+use super::fic::{Fig, Fig0_0};
 use super::frame::DetiTag;
 use super::msc::AudioFormat;
 use super::tables;
@@ -11,6 +11,16 @@ use super::tables;
 const ENTRY_TIMEOUT_FRAMES: u64 = 2000 / 24;
 /// how often expired entries are removed (40 frames = 960 ms)
 const SWEEP_INTERVAL_FRAMES: u64 = 40;
+/// the next configuration is only switched to when it was collected for at least this many
+/// frames: during a reconfiguration the next MCI is signalled within two 96 ms periods (§6.1)
+const NEXT_CONFIG_MIN_FRAMES: u64 = 2 * 96 / 24;
+/// CIF count modulo (FIG 0/0, deti DLFC) and modulo of its lower part (occurrence change)
+const CIF_COUNT_MODULO: u64 = 5000;
+const CIF_COUNT_LOWER_MODULO: u64 = 250;
+
+/// FIG 0/0 change flags: parts of the next configuration that are signalled
+const CHANGE_SUBCHANNELS: u8 = 0b01;
+const CHANGE_SERVICES: u8 = 0b10;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Subchannel {
@@ -88,6 +98,31 @@ impl ServiceComponent {
             last_seen: frame,
         }
     }
+
+    // the same component of a service: same packet mode SCId or same stream mode sub-channel
+    fn is_same(&self, other: &ServiceComponent) -> bool {
+        match (&self.packet, &other.packet) {
+            (Some(a), Some(b)) => a.scid == b.scid,
+            (None, None) => self.scid == other.scid,
+            _ => false,
+        }
+    }
+}
+
+/// multiplex reconfiguration announced in FIG 0/0
+#[derive(Debug, Clone, Copy)]
+struct Change {
+    flags: u8,
+    // CIF (unwrapped count) from which the next configuration applies
+    at: u64,
+}
+
+/// next configuration, built from the MCI FIGs with the C/N flag set
+#[derive(Debug, Clone)]
+struct NextConfig {
+    mci: Ensemble,
+    // frame in which collecting started
+    since: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +149,15 @@ pub struct Ensemble {
     // frames (24 ms) fed so far - time base for removing entries that left the multiplex
     #[serde(skip)]
     frame: u64,
+    // CIFs fed so far, unwrapped from the deti frame count - time base for reconfigurations
+    #[serde(skip)]
+    cif: u64,
+    #[serde(skip)]
+    last_cif_count: Option<u16>,
+    #[serde(skip)]
+    change: Option<Change>,
+    #[serde(skip)]
+    next: Option<Box<NextConfig>>,
 }
 
 impl Default for Ensemble {
@@ -147,6 +191,10 @@ impl Ensemble {
             complete: false,
             packet_components: Vec::new(),
             frame: 0,
+            cif: 0,
+            last_cif_count: None,
+            change: None,
+            next: None,
         }
     }
 
@@ -155,179 +203,35 @@ impl Ensemble {
 
         self.frame += 1;
         let frame = self.frame;
+        self.advance_cif(tag.cif_count);
+
+        // first CIF of an announced reconfiguration: switch before reading its FIGs
+        if self.change.is_some_and(|c| self.cif >= c.at) {
+            updated |= self.reconfigure();
+        }
 
         for fig in &tag.figs {
             // MCI for the next configuration (multiplex reconfiguration) - not valid yet
             if Self::is_next_config(fig) {
+                self.next
+                    .get_or_insert_with(|| {
+                        Box::new(NextConfig {
+                            mci: Ensemble::new(),
+                            since: frame,
+                        })
+                    })
+                    .mci
+                    .apply(fig, frame);
                 continue;
             }
 
-            match fig {
-                Fig::F0_0(fig) => {
-                    updated |= self.eid.replace(fig.eid) != Some(fig.eid);
-                    updated |= self.al_flag.replace(fig.al_flag) != Some(fig.al_flag);
-                }
-                Fig::F0_1(fig) => {
-                    for sc in &fig.subchannels {
-                        let existing_sc = self.subchannels.iter_mut().find(|s| s.id == sc.id);
+            updated |= self.apply(fig, frame);
 
-                        match existing_sc {
-                            Some(existing_sc) => {
-                                existing_sc.last_seen = frame;
-                                updated |= existing_sc.start.replace(sc.start) != Some(sc.start);
-                                updated |= existing_sc.size.replace(sc.size.unwrap_or_default())
-                                    != sc.size;
-                                updated |=
-                                    existing_sc.bitrate.replace(sc.bitrate.unwrap_or_default())
-                                        != sc.bitrate;
-                                if existing_sc.pl != sc.pl {
-                                    existing_sc.pl = sc.pl.clone();
-                                    updated = true;
-                                }
-                            }
-                            None => {
-                                self.subchannels.push(Subchannel {
-                                    id: sc.id,
-                                    start: Some(sc.start),
-                                    size: sc.size,
-                                    pl: sc.pl.clone(),
-                                    bitrate: sc.bitrate,
-                                    last_seen: frame,
-                                });
-                                updated = true;
-                            }
-                        }
-                    }
+            // SI of services introduced by the next configuration may be signalled in advance
+            if matches!(fig, Fig::F0_5(_) | Fig::F1_1(_) | Fig::F1_5(_)) {
+                if let Some(next) = &mut self.next {
+                    next.mci.apply(fig, frame);
                 }
-                Fig::F0_2(fig) => {
-                    for entry in &fig.services {
-                        updated |= self.add_component(entry, frame);
-                    }
-                }
-                Fig::F0_3(fig) => {
-                    for pc in &fig.components {
-                        let info = PacketInfo {
-                            scid: pc.scid,
-                            address: pc.packet_address,
-                            dscty: pc.dscty,
-                            data_groups: !pc.dg_flag,
-                        };
-
-                        let entry = PacketEntry {
-                            subchid: pc.subchid,
-                            info: info.clone(),
-                            last_seen: frame,
-                        };
-                        match self
-                            .packet_components
-                            .iter_mut()
-                            .find(|p| p.info.scid == pc.scid)
-                        {
-                            Some(existing) => *existing = entry,
-                            None => self.packet_components.push(entry),
-                        }
-
-                        // update already known components
-                        for component in self.components_mut() {
-                            if component.packet.as_ref().map(|p| p.scid) == Some(pc.scid)
-                                && (component.packet.as_ref() != Some(&info)
-                                    || component.scid != pc.subchid)
-                            {
-                                component.scid = pc.subchid;
-                                component.subchannel_id = Some(pc.subchid);
-                                component.ty = Some(pc.dscty);
-                                component.packet = Some(info.clone());
-                                updated = true;
-                            }
-                        }
-                    }
-                }
-                Fig::F0_8(fig) => {
-                    for entry in &fig.components {
-                        let Some(service) = self.services.iter_mut().find(|s| s.sid == entry.sid)
-                        else {
-                            continue;
-                        };
-
-                        let component = service.components.iter_mut().find(|c| {
-                            match (entry.subchid, entry.packet_scid) {
-                                (Some(subchid), _) => {
-                                    c.transport != Transport::PacketData && c.scid == subchid
-                                }
-                                (_, Some(scid)) => c.packet.as_ref().map(|p| p.scid) == Some(scid),
-                                _ => false,
-                            }
-                        });
-
-                        if let Some(component) = component {
-                            updated |= component.scids.replace(entry.scids) != Some(entry.scids);
-                        }
-                    }
-                }
-                Fig::F0_9(fig) => {
-                    updated |= self.ecc.replace(fig.ecc) != Some(fig.ecc);
-                }
-                Fig::F0_5(fig) => {
-                    for lang in &fig.services {
-                        for service in &mut self.services {
-                            if let Some(component) =
-                                service.components.iter_mut().find(|c| c.scid == lang.scid)
-                            {
-                                updated |= component.language.replace(lang.language)
-                                    != Some(lang.language);
-                            }
-                        }
-                    }
-                }
-                Fig::F0_13(fig) => {
-                    for entry in &fig.services {
-                        let Some(service) = self.services.iter_mut().find(|s| s.sid == entry.sid)
-                        else {
-                            continue;
-                        };
-
-                        // SCIdS 0 is the primary component, others are mapped via FIG 0/8
-                        let component = if entry.scids == 0 {
-                            service.components.iter_mut().find(|c| c.primary)
-                        } else {
-                            service
-                                .components
-                                .iter_mut()
-                                .find(|c| c.scids == Some(entry.scids))
-                        };
-
-                        if let Some(component) = component {
-                            if component.user_apps != entry.uas {
-                                component.user_apps = entry.uas.clone();
-                                updated = true;
-                            }
-                        }
-                    }
-                }
-                Fig::F1_0(fig) => {
-                    updated |= self.label.replace(fig.label.clone()) != Some(fig.label.clone());
-                    updated |= self.short_label.replace(fig.short_label.clone())
-                        != Some(fig.short_label.clone());
-                }
-                Fig::F1_1(fig) => {
-                    if let Some(service) =
-                        self.services.iter_mut().find(|s| s.sid == fig.sid as u32)
-                    {
-                        updated |=
-                            service.label.replace(fig.label.clone()) != Some(fig.label.clone());
-                        updated |= service.short_label.replace(fig.short_label.clone())
-                            != Some(fig.short_label.clone());
-                    }
-                }
-                Fig::F1_5(fig) => {
-                    if let Some(service) = self.services.iter_mut().find(|s| s.sid == fig.sid) {
-                        updated |=
-                            service.label.replace(fig.label.clone()) != Some(fig.label.clone());
-                        updated |= service.short_label.replace(fig.short_label.clone())
-                            != Some(fig.short_label.clone());
-                    }
-                }
-                _ => {}
             }
         }
 
@@ -355,14 +259,301 @@ impl Ensemble {
         updated
     }
 
+    // apply a FIG to the ensemble. returns true if the ensemble changed.
+    fn apply(&mut self, fig: &Fig, frame: u64) -> bool {
+        let mut updated = false;
+
+        match fig {
+            Fig::F0_0(fig) => {
+                updated |= self.eid.replace(fig.eid) != Some(fig.eid);
+                updated |= self.al_flag.replace(fig.al_flag) != Some(fig.al_flag);
+                self.announce(fig);
+            }
+            Fig::F0_1(fig) => {
+                for sc in &fig.subchannels {
+                    let existing_sc = self.subchannels.iter_mut().find(|s| s.id == sc.id);
+
+                    match existing_sc {
+                        Some(existing_sc) => {
+                            existing_sc.last_seen = frame;
+                            updated |= existing_sc.start.replace(sc.start) != Some(sc.start);
+                            updated |=
+                                existing_sc.size.replace(sc.size.unwrap_or_default()) != sc.size;
+                            updated |= existing_sc.bitrate.replace(sc.bitrate.unwrap_or_default())
+                                != sc.bitrate;
+                            if existing_sc.pl != sc.pl {
+                                existing_sc.pl = sc.pl.clone();
+                                updated = true;
+                            }
+                        }
+                        None => {
+                            self.subchannels.push(Subchannel {
+                                id: sc.id,
+                                start: Some(sc.start),
+                                size: sc.size,
+                                pl: sc.pl.clone(),
+                                bitrate: sc.bitrate,
+                                last_seen: frame,
+                            });
+                            updated = true;
+                        }
+                    }
+                }
+            }
+            Fig::F0_2(fig) => {
+                for entry in &fig.services {
+                    updated |= self.add_component(entry, frame);
+                }
+            }
+            Fig::F0_3(fig) => {
+                for pc in &fig.components {
+                    let info = PacketInfo {
+                        scid: pc.scid,
+                        address: pc.packet_address,
+                        dscty: pc.dscty,
+                        data_groups: !pc.dg_flag,
+                    };
+
+                    let entry = PacketEntry {
+                        subchid: pc.subchid,
+                        info: info.clone(),
+                        last_seen: frame,
+                    };
+                    match self
+                        .packet_components
+                        .iter_mut()
+                        .find(|p| p.info.scid == pc.scid)
+                    {
+                        Some(existing) => *existing = entry,
+                        None => self.packet_components.push(entry),
+                    }
+
+                    // update already known components
+                    for component in self.components_mut() {
+                        if component.packet.as_ref().map(|p| p.scid) == Some(pc.scid)
+                            && (component.packet.as_ref() != Some(&info)
+                                || component.scid != pc.subchid)
+                        {
+                            component.scid = pc.subchid;
+                            component.subchannel_id = Some(pc.subchid);
+                            component.ty = Some(pc.dscty);
+                            component.packet = Some(info.clone());
+                            updated = true;
+                        }
+                    }
+                }
+            }
+            Fig::F0_8(fig) => {
+                for entry in &fig.components {
+                    let Some(service) = self.services.iter_mut().find(|s| s.sid == entry.sid)
+                    else {
+                        continue;
+                    };
+
+                    let component = service.components.iter_mut().find(|c| {
+                        match (entry.subchid, entry.packet_scid) {
+                            (Some(subchid), _) => {
+                                c.transport != Transport::PacketData && c.scid == subchid
+                            }
+                            (_, Some(scid)) => c.packet.as_ref().map(|p| p.scid) == Some(scid),
+                            _ => false,
+                        }
+                    });
+
+                    if let Some(component) = component {
+                        updated |= component.scids.replace(entry.scids) != Some(entry.scids);
+                    }
+                }
+            }
+            Fig::F0_9(fig) => {
+                updated |= self.ecc.replace(fig.ecc) != Some(fig.ecc);
+            }
+            Fig::F0_5(fig) => {
+                for lang in &fig.services {
+                    for service in &mut self.services {
+                        if let Some(component) =
+                            service.components.iter_mut().find(|c| c.scid == lang.scid)
+                        {
+                            updated |=
+                                component.language.replace(lang.language) != Some(lang.language);
+                        }
+                    }
+                }
+            }
+            Fig::F0_13(fig) => {
+                for entry in &fig.services {
+                    let Some(service) = self.services.iter_mut().find(|s| s.sid == entry.sid)
+                    else {
+                        continue;
+                    };
+
+                    // SCIdS 0 is the primary component, others are mapped via FIG 0/8
+                    let component = if entry.scids == 0 {
+                        service.components.iter_mut().find(|c| c.primary)
+                    } else {
+                        service
+                            .components
+                            .iter_mut()
+                            .find(|c| c.scids == Some(entry.scids))
+                    };
+
+                    if let Some(component) = component {
+                        if component.user_apps != entry.uas {
+                            component.user_apps = entry.uas.clone();
+                            updated = true;
+                        }
+                    }
+                }
+            }
+            Fig::F1_0(fig) => {
+                updated |= self.label.replace(fig.label.clone()) != Some(fig.label.clone());
+                updated |= self.short_label.replace(fig.short_label.clone())
+                    != Some(fig.short_label.clone());
+            }
+            Fig::F1_1(fig) => {
+                if let Some(service) = self.services.iter_mut().find(|s| s.sid == fig.sid as u32) {
+                    updated |= service.label.replace(fig.label.clone()) != Some(fig.label.clone());
+                    updated |= service.short_label.replace(fig.short_label.clone())
+                        != Some(fig.short_label.clone());
+                }
+            }
+            Fig::F1_5(fig) => {
+                if let Some(service) = self.services.iter_mut().find(|s| s.sid == fig.sid) {
+                    updated |= service.label.replace(fig.label.clone()) != Some(fig.label.clone());
+                    updated |= service.short_label.replace(fig.short_label.clone())
+                        != Some(fig.short_label.clone());
+                }
+            }
+            _ => {}
+        }
+
+        updated
+    }
+
     fn is_next_config(fig: &Fig) -> bool {
         match fig {
             Fig::F0_1(f) => f.base.next_config(),
             Fig::F0_2(f) => f.base.next_config(),
             Fig::F0_3(f) => f.base.next_config(),
             Fig::F0_8(f) => f.base.next_config(),
+            Fig::F0_13(f) => f.base.next_config(),
             _ => false,
         }
+    }
+
+    // unwrap the modulo-5 000 frame count of the deti tag (one ETI frame per CIF)
+    fn advance_cif(&mut self, cif_count: u16) {
+        let delta = match self.last_cif_count {
+            Some(last) => (cif_count as u64 + CIF_COUNT_MODULO - last as u64) % CIF_COUNT_MODULO,
+            None => 1,
+        };
+        self.last_cif_count = Some(cif_count);
+        self.cif += delta;
+    }
+
+    // FIG 0/0 change flags: schedule (or cancel) the switch to the next configuration
+    fn announce(&mut self, fig: &Fig0_0) {
+        let Some(occurrence) = fig.occurrence_change else {
+            if self.change.take().is_some() {
+                log::info!("Ensemble: reconfiguration withdrawn");
+            }
+            self.next = None;
+            return;
+        };
+
+        // the earliest CIF whose lower count part equals the occurrence change
+        let lower = fig.cif_count as u64 % CIF_COUNT_LOWER_MODULO;
+        let ahead = (occurrence as u64 + CIF_COUNT_LOWER_MODULO - lower) % CIF_COUNT_LOWER_MODULO;
+        let at = self.cif + ahead;
+
+        if self.change.map(|c| c.at) != Some(at) {
+            log::info!(
+                "Ensemble: reconfiguration announced in {} CIFs ({} ms) - change flags {:02b}",
+                ahead,
+                ahead * 24,
+                fig.change_flags
+            );
+        }
+
+        self.change = Some(Change {
+            flags: fig.change_flags,
+            at,
+        });
+    }
+
+    // replace the current MCI with the next configuration. SI and data not repeated in the
+    // next configuration (labels, languages, audio format) are kept for unchanged services and
+    // components. returns true if the ensemble changed.
+    fn reconfigure(&mut self) -> bool {
+        let Some(change) = self.change.take() else {
+            return false;
+        };
+
+        // otherwise the entries of the old configuration time out (and new ones are added)
+        // as the current MCI is received
+        let Some(next) = self.next.take() else {
+            log::warn!("Ensemble: reconfiguration without next configuration");
+            return false;
+        };
+        if self.frame - next.since < NEXT_CONFIG_MIN_FRAMES {
+            log::warn!("Ensemble: next configuration incomplete - not switching");
+            return false;
+        }
+
+        let frame = self.frame;
+        let next = next.mci;
+
+        // legacy change flags 01 / 10: only part of the next configuration is signalled
+        if change.flags & CHANGE_SUBCHANNELS != 0 {
+            self.subchannels = next.subchannels;
+        }
+        if change.flags & CHANGE_SERVICES != 0 {
+            self.packet_components = next.packet_components;
+            let current = std::mem::replace(&mut self.services, next.services);
+
+            for service in &mut self.services {
+                let Some(old) = current.iter().find(|s| s.sid == service.sid) else {
+                    continue;
+                };
+                if service.label.is_none() {
+                    service.label = old.label.clone();
+                    service.short_label = old.short_label.clone();
+                }
+                for c in &mut service.components {
+                    let Some(o) = old.components.iter().find(|o| o.is_same(c)) else {
+                        continue;
+                    };
+                    c.language = c.language.or(o.language);
+                    c.scids = c.scids.or(o.scids);
+                    if c.audio_format.is_none() {
+                        c.audio_format = o.audio_format.clone();
+                    }
+                    if c.user_apps.is_empty() {
+                        c.user_apps = o.user_apps.clone();
+                    }
+                }
+            }
+        }
+
+        // the next configuration was collected over several frames - it is all current now
+        for sc in &mut self.subchannels {
+            sc.last_seen = frame;
+        }
+        for p in &mut self.packet_components {
+            p.last_seen = frame;
+        }
+        for c in self.components_mut() {
+            c.last_seen = frame;
+        }
+
+        log::info!(
+            "Ensemble: reconfigured at CIF {} - {} services, {} sub-channels",
+            self.last_cif_count.unwrap_or_default(),
+            self.services.len(),
+            self.subchannels.len()
+        );
+
+        true
     }
 
     // remove sub-channels, components and services that are no longer announced.
@@ -459,15 +650,13 @@ impl Ensemble {
             _ => return false,
         };
 
-        let same = |c: &ServiceComponent| match (&c.packet, &component.packet) {
-            (Some(a), Some(b)) => a.scid == b.scid,
-            (None, None) => c.scid == component.scid,
-            _ => false,
-        };
-
         match self.services.iter_mut().find(|s| s.sid == entry.sid) {
             Some(service) => {
-                if let Some(existing) = service.components.iter_mut().find(|c| same(c)) {
+                if let Some(existing) = service
+                    .components
+                    .iter_mut()
+                    .find(|c| c.is_same(&component))
+                {
                     existing.last_seen = frame;
                     return false;
                 }
@@ -517,6 +706,10 @@ impl Ensemble {
         self.subchannels.clear();
         self.packet_components.clear();
         self.frame = 0;
+        self.cif = 0;
+        self.last_cif_count = None;
+        self.change = None;
+        self.next = None;
     }
 }
 
@@ -548,8 +741,15 @@ mod tests {
         fib
     }
 
+    // feed a frame with the CIF count following the frames fed so far
     fn feed(ensemble: &mut Ensemble, fib: Vec<u8>) {
+        let cif_count = (ensemble.frame % CIF_COUNT_MODULO) as u16;
+        feed_at(ensemble, cif_count, fib);
+    }
+
+    fn feed_at(ensemble: &mut Ensemble, cif_count: u16, fib: Vec<u8>) {
         let tag = DetiTag {
+            cif_count,
             atstf: vec![],
             figs: FicDecoder::from_bytes(&fib).unwrap(),
             rfudf: vec![],
@@ -644,5 +844,147 @@ mod tests {
         feed(&mut e, fib(0, &["81040006", "824f32013f06"]));
         assert!(e.services.is_empty());
         assert!(e.subchannels.is_empty());
+    }
+
+    // FIG 0/0 for EId 0x4FFF in the CIF with the given count, optionally announcing a
+    // reconfiguration (change flags 11) at the occurrence change
+    fn fig0_0(cif_count: u16, occurrence: Option<u8>) -> String {
+        let flags = if occurrence.is_some() { 0xC0 } else { 0x00 };
+        let mut s = format!(
+            "004fff{:02x}{:02x}",
+            flags | (cif_count / 250) as u8,
+            cif_count % 250
+        );
+        if let Some(o) = occurrence {
+            s += &format!("{o:02x}");
+        }
+        s
+    }
+
+    // FIG 1/1 programme service label
+    fn fig1_1(sid: u16, label: &str) -> String {
+        format!("01{sid:04x}{}ff00", hex_label(label))
+    }
+
+    fn hex_label(label: &str) -> String {
+        format!("{label:16}")
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn sid(e: &Ensemble, sid: u32) -> Option<&Service> {
+        e.services.iter().find(|s| s.sid == sid)
+    }
+
+    // current: 0x4F32 on SubChId 1
+    const CURRENT_MCI: [&str; 2] = ["01040006", "024f32013f06"];
+    // next: 0x4F32 moves to SubChId 3, 0x4F33 added on SubChId 4
+    const NEXT_MCI: [&str; 2] = ["810c0006101006", "824f32013f0e4f33013f12"];
+
+    #[test]
+    fn switches_to_next_configuration_at_occurrence_change() {
+        let mut e = Ensemble::new();
+        for count in 0..10 {
+            feed_at(&mut e, count, fib(0, &CURRENT_MCI));
+        }
+        feed_at(&mut e, 10, fib(1, &[&fig1_1(0x4F32, "OLD SERVICE")]));
+
+        // announced at CIF count 11 - the next configuration applies from count 31
+        for count in 11..31 {
+            let fig0_0 = fig0_0(count, Some(31));
+            feed_at(
+                &mut e,
+                count,
+                fib(0, &[&fig0_0, CURRENT_MCI[0], CURRENT_MCI[1]]),
+            );
+            feed_at(&mut e, count, fib(0, &NEXT_MCI));
+            // label of the service introduced by the reconfiguration
+            feed_at(&mut e, count, fib(1, &[&fig1_1(0x4F33, "NEW SERVICE")]));
+        }
+
+        // still the current configuration
+        assert_eq!(e.services.len(), 1);
+        assert_eq!(e.subchannels.len(), 1);
+        assert_eq!(sid(&e, 0x4F32).unwrap().components[0].scid, 1);
+
+        // first CIF of the next configuration - no FIGs needed to switch
+        feed_at(&mut e, 31, fib(0, &[]));
+
+        assert_eq!(e.services.len(), 2);
+        let mut ids: Vec<_> = e.subchannels.iter().map(|s| s.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![3, 4]);
+
+        let moved = sid(&e, 0x4F32).unwrap();
+        assert_eq!(moved.components[0].scid, 3);
+        assert_eq!(moved.label.as_deref(), Some("OLD SERVICE"));
+
+        let added = sid(&e, 0x4F33).unwrap();
+        assert_eq!(added.components[0].scid, 4);
+        assert_eq!(added.label.as_deref(), Some("NEW SERVICE"));
+    }
+
+    #[test]
+    fn keeps_current_configuration_when_reconfiguration_withdrawn() {
+        let mut e = Ensemble::new();
+        for count in 0..20 {
+            let fig0_0 = fig0_0(count, Some(30));
+            feed_at(
+                &mut e,
+                count,
+                fib(0, &[&fig0_0, CURRENT_MCI[0], CURRENT_MCI[1]]),
+            );
+            feed_at(&mut e, count, fib(0, &NEXT_MCI));
+        }
+        // change flags 00 before the occurrence change
+        feed_at(&mut e, 20, fib(0, &[&fig0_0(20, None)]));
+        for count in 21..40 {
+            feed_at(&mut e, count, fib(0, &CURRENT_MCI));
+        }
+
+        assert_eq!(e.services.len(), 1);
+        assert_eq!(sid(&e, 0x4F32).unwrap().components[0].scid, 1);
+    }
+
+    #[test]
+    fn does_not_switch_to_partially_received_next_configuration() {
+        let mut e = Ensemble::new();
+        for count in 0..10 {
+            feed_at(&mut e, count, fib(0, &CURRENT_MCI));
+        }
+        // tuned in just before the reconfiguration: next MCI seen in 2 frames only
+        for count in 10..12 {
+            let fig0_0 = fig0_0(count, Some(12));
+            feed_at(&mut e, count, fib(0, &[&fig0_0, NEXT_MCI[0], NEXT_MCI[1]]));
+        }
+        feed_at(&mut e, 12, fib(0, &[]));
+
+        assert_eq!(e.services.len(), 1);
+        assert_eq!(sid(&e, 0x4F32).unwrap().components[0].scid, 1);
+    }
+
+    #[test]
+    fn switches_across_cif_count_wrap_with_lost_frames() {
+        let mut e = Ensemble::new();
+        // CIF count 4 990 (lower part 240), occurrence change 5: 15 CIFs ahead, at count 5
+        for count in 4980..5000 {
+            let fig0_0 = fig0_0(count, (count >= 4990).then_some(5));
+            feed_at(
+                &mut e,
+                count,
+                fib(0, &[&fig0_0, CURRENT_MCI[0], CURRENT_MCI[1]]),
+            );
+            feed_at(&mut e, count, fib(0, &NEXT_MCI));
+        }
+        for count in 0..4 {
+            feed_at(&mut e, count, fib(0, &[&fig0_0(count, Some(5))]));
+        }
+        assert_eq!(e.services.len(), 1);
+
+        // counts 4 to 6 lost
+        feed_at(&mut e, 7, fib(0, &[]));
+        assert_eq!(e.services.len(), 2);
+        assert_eq!(sid(&e, 0x4F32).unwrap().components[0].scid, 3);
     }
 }

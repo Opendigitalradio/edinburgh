@@ -41,13 +41,17 @@ pub struct Fig1 {
 pub struct Fig0_0 {
     base: Fig0,
     pub eid: u16,
+    /// change flags: 0 = no change, 3 = complete next MCI signalled,
+    /// 1 / 2 = next sub-channel / service organization only (legacy)
+    pub change_flags: u8,
     pub al_flag: bool,
+    /// CIF count (modulo 5 000) of the CIF the FIG is carried in
+    pub cif_count: u16,
+    /// lower part of the CIF count from which the next configuration applies
+    pub occurrence_change: Option<u8>,
 }
 impl Fig0_0 {
     // FIG 0/0 - Ensemble information (MCI)
-    // EID and alarm flag only
-    // TODO: parse change flags + occurrence change (CIF count of a multiplex reconfiguration).
-    //       could switch the ensemble at the exact CIF instead of waiting for entries to time out.
     pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
         if data.len() < 4 {
             return Err(FigError::InvalidSize { l: data.len() });
@@ -56,12 +60,30 @@ impl Fig0_0 {
         // 16-bit Ensemble ID (Big-Endian)
         let eid = u16::from_be_bytes([data[0], data[1]]);
 
+        let change_flags = data[2] >> 6;
+
         // alarm flag (bit 5 of data[2])
         let al_flag = (data[2] & 0x20) != 0;
 
+        // CIF count: modulo-20 higher part, modulo-250 lower part
+        let cif_count = (data[2] & 0x1F) as u16 * 250 + data[3] as u16;
+
+        // occurrence change is only present when a reconfiguration is signalled
+        let occurrence_change = match change_flags {
+            0 => None,
+            _ => Some(*data.get(4).ok_or(FigError::InvalidSize { l: data.len() })?),
+        };
+
         // log::debug!("FIG0/0: EID: 0x{:04X}, AL: {}", eid, al_flag);
 
-        Ok(Self { base, eid, al_flag })
+        Ok(Self {
+            base,
+            eid,
+            change_flags,
+            al_flag,
+            cif_count,
+            occurrence_change,
+        })
     }
 }
 
@@ -597,7 +619,7 @@ impl Fig0_10 {
 
 #[derive(Debug, Serialize)]
 pub struct Fig0_13 {
-    base: Fig0,
+    pub base: Fig0,
     pub services: Vec<ServiceUA>,
 }
 
@@ -859,6 +881,7 @@ impl FicDecoder {
 
         if crc_stored != crc_calculated {
             log::warn!("FicDecoder: Discarding FIB due to CRC mismatch");
+            return Ok(Vec::new());
         }
 
         let mut figs: Vec<Fig> = Vec::new();
@@ -985,6 +1008,39 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn parses_fig0_0_reconfiguration_announcement() {
+        // EId 0x4FFF, change flags 11, CIF count 3 * 250 + 200, occurrence change 180
+        let Fig::F0_0(fig) = FicDecoder::decode_fig0(&hex("004fffc3c8b4")).unwrap() else {
+            panic!("expected FIG 0/0");
+        };
+        assert_eq!(fig.eid, 0x4FFF);
+        assert_eq!(fig.change_flags, 3);
+        assert!(!fig.al_flag);
+        assert_eq!(fig.cif_count, 950);
+        assert_eq!(fig.occurrence_change, Some(180));
+
+        // no change: occurrence change field absent
+        let Fig::F0_0(fig) = FicDecoder::decode_fig0(&hex("004fff23c8")).unwrap() else {
+            panic!("expected FIG 0/0");
+        };
+        assert_eq!(fig.change_flags, 0);
+        assert!(fig.al_flag);
+        assert_eq!(fig.occurrence_change, None);
+    }
+
+    #[test]
+    fn discards_fib_with_crc_error() {
+        let mut fib = vec![0xFF; 32];
+        fib[..6].copy_from_slice(&hex("05004fff0300"));
+        let crc = utils::calc_crc16_ccitt(&fib[..30]);
+        fib[30..].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(FicDecoder::decode_fib(&fib).unwrap().len(), 1);
+
+        fib[3] ^= 0x01;
+        assert!(FicDecoder::decode_fib(&fib).unwrap().is_empty());
     }
 
     #[test]
