@@ -2,7 +2,7 @@
 name = "edinburgh-air-receiver"
 version = "0.0.1"
 edition = "2021"
-description = "Receive a DAB ensemble from RTL-SDR and serve it as EDI over TCP"
+description = "Receive DAB as EDI over TCP or scan for ensembles using RTL-SDR"
 
 [dependencies]
 clap = { version = "4.5.32", features = ["derive"] }

@@ -2,6 +2,8 @@ mod args;
 mod gain;
 mod input;
 mod output;
+mod scan;
+mod sdr;
 
 use std::process::ExitCode;
 
@@ -44,6 +46,9 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    if args.scan {
+        return scan::run(args);
+    }
     let server = EdiServer::bind(args.listen)?;
     input::run(args, &server)
 }

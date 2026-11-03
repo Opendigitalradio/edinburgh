@@ -14,15 +14,22 @@ RTL-SDR CU8 IQ -> OFDM / FFT / DQPSK -> FIC + MSC -> decoded CIF -> EDI AF -> TC
   `-v` / `RUST_LOG` conventions.
 - `src/args.rs`: Clap arguments, channel/gain validation, typed paths and address.
 - `src/input.rs`: SDR/file input, CU8 conversion, replay clock, and EDI publication.
+- `src/iq.rs`: CU8 conversion and partial-read handling shared by receive and scan.
+- `src/sdr.rs`: device opening, initial gain and gain updates shared by both modes.
+- `src/scan.rs`: scan orchestration, dwell budgets, and discovery table output.
 - `src/gain.rs`: software tuner-gain control.
 - `src/output.rs`: TCP clients and bounded per-client queues.
 - `src/dab/`: the extracted OFDM/FIC/FEC/MSC decoder stages and ensemble receiver.
 - `src/eti.rs`: ETI(NI) parsing and EDI encoding, also accepting decoded CIFs directly.
 
-Input and DSP are blocking, so they run outside a network event loop. Each TCP
-client has a writer thread and bounded queue; a slow client cannot block the
-RF processing path. Writes time out, idle disconnected clients are removed,
-and dropping the server closes sockets and stops the listener.
+The main thread runs input processing and DSP synchronously; TCP acceptance
+has a separate thread. Each client has a writer thread and a queue of at most
+32 AF frames. Publication
+uses nonblocking queue sends; a full queue disconnects that client instead of
+waiting for its socket. Socket writes have a one-second timeout, and idle
+disconnected clients are checked about once per second. Dropping the server
+stops the listener and closes client sockets; pending output is not guaranteed
+to drain on shutdown.
 
 The DAB stages are adapted from `xoolive/desperado`'s `dabradio` crate at
 commit `6705d66`. The inspection clone under `__ref/` is not a build dependency.
@@ -37,9 +44,12 @@ FIC groups and MSC symbols in order. It uses CRC-valid FIG 0/0 counters when
 available and advances the counter when they are missing; it never reuses a
 cached counter as if it were a fresh observation.
 
-MSC time deinterleaving delays output by 16 CIFs. The matching original FIC
-is buffered for exactly that delay. All original FIB positions, including
-CRC-invalid FIBs, survive transport. Only valid FIBs update receiver state.
+MSC time deinterleaving delays decoded data by 16 input CIFs (384 ms). The
+matching original FIC is buffered for that delay, retaining at most 16 groups
+between input CIFs. This is the interleaver delay, not the total receiver
+latency: OFDM acquisition, configuration collection, input buffering, and the
+consumer add further delay. In each emitted CIF, all three original FIB slots,
+including CRC-invalid FIBs, are preserved. Only valid FIBs update receiver state.
 
 A CIF discontinuity resets the MSC history and FIC delay. OFDM reacquisition
 also clears the old ensemble configuration. Changing the subchannel layout
@@ -47,14 +57,21 @@ restarts all handlers together; keeping old ready handlers while clearing
 their FIC delay would pair old MSC with newer signalling. Unsupported
 configurations suspend complete-ensemble output, log their parameters once
 per configuration change, and cannot grow the FIC buffer without bound.
+Output requires a decoded payload from every subchannel in the currently
+known configuration. There is no separate proof that all configuration FIGs
+have been received during initial acquisition.
 
 The receiver collects C/N=1 subchannel configurations separately, ignores
 other-ensemble configuration, and switches at the announced occurrence CIF.
-As in `shared/src/dab/ensemble.rs`, it requires at least two transmission
-frames of next-configuration collection and ages out current entries no longer
-announced for roughly two seconds. If the announcement/configuration is missed,
-it recollects current signalling. Reconfiguration can produce a warmup gap;
-seamless switching is not implemented.
+As in `shared/src/dab/ensemble.rs`, it requires at least eight CIFs (192 ms,
+two transmission frames) of next-configuration collection. This is a minimum
+collection period, not an explicit completeness check. Current entries expire
+after more than 83 CIFs without an announcement; a sweep every 40 CIFs makes
+actual removal occur after about 2–3 seconds of CIF-clock time. Missing or
+too-recent next configuration at a scheduled switch clears the current layout
+for recollection. If the change announcement itself was missed, stale entries
+are removed by expiry. Reconfiguration can produce a warmup gap; seamless
+switching is not implemented.
 
 EEP-A, EEP-B and table-driven legacy UEP are supported. The EDI protection
 field includes the EEP option bits, and EEP 2-A at 8 kbit/s uses its special
@@ -67,23 +84,80 @@ The Viterbi decoder traces back from the known zero termination state for
 both FIC and MSC. Its fixed-state tables and contiguous survivor buffer avoid
 allocating a separate vector for every trellis step.
 
+## Ensemble scanning
+
+`--scan` performs one sweep over the existing 38-block Band III table and exits.
+It opens the RTL-SDR once and does not bind the EDI listener. Each block stops
+and drops its streaming handle before the next retune; that joins the old USB
+worker and discards its delivery queue. A new stream resets the USB endpoint.
+The scan additionally discards the first 100 ms of IQ after tuning and creates
+a fresh decoder, IQ converter, and software gain controller for every block.
+
+`src/dab/fic/probe.rs` reuses OFDM acquisition, DQPSK, FIC FEC, CRC checks and
+ensemble metadata parsing. OFDM still acquires a complete transmission frame,
+but only the PRS and three FIC symbols are passed to DQPSK/FEC; no MSC handlers,
+time-deinterleavers or EDI frames are created. FIC quality is fed back into OFDM
+frequency tracking and software gain control as in normal reception.
+
+Discovery requires the same ensemble ID in current-ensemble, CRC-valid FIG 0/0
+announcements from at least two distinct OFDM frames, with advancing CIF counts,
+and at least three valid FIBs during the probe. Duplicate announcements within
+one frame do not count as separate confirmations. Other-ensemble/next-config
+announcements are ignored; conflicting IDs within a frame discard the candidate.
+The ensemble label is taken only from valid signalling for the matching ID.
+Confirmed IDs are reported at timeout even if their label is still missing.
+
+The default base timeout is two seconds. The first candidate or each requested
+gain change can extend the deadline to one second after that event, bounded by
+twice the base timeout. A confirmed, labelled ensemble may finish after the
+smaller of the base timeout and one second, provided at least one second has
+elapsed since the last gain change. `--scan-dwell` controls the base timeout
+(0.5–30 seconds). These are processing-time budgets; tuning and USB teardown
+add overhead. A block with no usable IQ fails the scan instead of being reported
+as an empty RF channel. Driver errors also terminate the scan with an error.
+
+Results are flushed to stdout immediately, one row per discovered block, including
+block/frequency, ID, label and FIC CRC percentage across the probe. The same ID
+on multiple frequencies is preserved as separate discoveries. Progress uses
+tracing on stderr, with gain configuration and adjustments at debug level.
+After device shutdown, the complete discoveries are repeated together in a
+final summary table. A successful sweep with no discoveries exits normally
+and prints an explicit no-ensembles-found summary. Scan confirms ensemble
+signalling, not playable audio.
+
 ## Gain control
 
 `--gain-db` chooses the nearest supported manual tuner-gain step. With
 `--gain-auto`, that is the initial gain for an application-controlled loop;
-the flags can be combined. Hardware tuner AGC stays disabled. This replaces
+the flags can be combined. The R820T LNA/mixer hardware AGC stays disabled;
+the application adjusts those stages through manual-gain commands. The
+RTL2832's separate digital AGC has no CLI option here. This replaces
 the old direct `rs-rtl::set_gain_auto()` call, which decoded metadata but
 produced corrupt audio on the tested dongle. AbracaDABra also distinguishes
 software, driver, hardware and manual gain modes, with software as its default
 ([input documentation](https://github.com/KejPi/AbracaDABra#rtl-sdr)).
 
-The controller measures centered CU8 component RMS and clipping over 250 ms,
-allows 500 ms of settling after changes, and targets approximately -16 dBFS
-with a -20 to -12 dBFS dead band. It reduces gain when overloaded and only
-increases low-level input when FIC decoding is not already reliable. The loop
-uses supported tuner steps and logs every requested adjustment; measurement
-details are debug-level events. It does not estimate RF power in dBm or prove
-that a gain is optimal in every interference environment.
+The controller measures CU8 components centered on 127.5 over approximately
+250 ms of input, skipping 500 ms of samples at startup and after each change.
+Its RMS level uses component full scale as the dBFS reference. The nominal
+target is -16 dBFS, with these decisions:
+
+- Reduce gain above -12 dBFS or when more than 0.1% of component values are
+  at or near the ADC rails (codes 0–1 or 254–255).
+- Increase gain below -20 dBFS only when FIC decoding is not already reliable.
+  Reliable means at least 12 FIBs decoded since the preceding measurement,
+  with at least 95% passing CRC. This count can include the settling period.
+- Otherwise retain the gain. A reliable decode can therefore hold a gain even
+  below the nominal level band, as in the 20.7 dB live test.
+
+The requested correction is limited to +/-6 dB before rounding to the nearest
+supported tuner step; the actual step difference can be larger. Runtime changes
+are queued through the driver's asynchronous control handle. Logs report the
+requested step, not a hardware acknowledgement or gain measurement; driver
+errors are logged by `rs-rtl`. Gain configuration, change requests, and level
+measurements are debug-level events, enabled by `-v` or `RUST_LOG`.
+The controller does not estimate RF power in dBm or establish an optimal gain
+for every interference environment.
 
 `rs-rtl` 0.5.1's register-derived `read_gain()` value was previously divided by
 ten and logged as dB (e.g. 3.1 dB after setting 20.7). It is not used to confirm
@@ -96,22 +170,34 @@ overhead. Arbitrary IQ read boundaries preserve an unmatched I byte until its
 Q byte arrives; a half sample at EOF is an error. ETI replay distinguishes a
 clean EOF from a truncated final frame.
 
-Progress is reported every five seconds, including when synchronization fails.
-It includes input throughput, valid/invalid FIBs and emitted CIFs. A low live
-processing rate warns about possible sample loss; it does not measure USB FIFO
-overruns directly. Ten seconds without IQ from the driver ends with a timeout
-instead of leaving an apparently active receiver stalled indefinitely.
+The IQ input loop emits an info-level progress report about every five seconds,
+including while it receives samples without finding synchronization. These
+reports depend on the loop making progress and the selected log filter; there
+is no independent monitoring thread. Reports include input throughput, OFDM
+frames, valid/invalid FIBs, resynchronizations, known subchannels and emitted
+CIFs. Live throughput below 90% of the expected 2.048 MS/s warns about possible
+sample loss; it does not measure USB FIFO overruns directly. If the live loop
+receives no further IQ chunks for ten seconds, it returns a timeout error.
+ETI replay reports valid and invalid ETI frame counts separately.
 
 ## Validation
 
 Host: Apple Silicon macOS. Device: RTL2838UHIDIR (`0bda:2838`, serial
 `00000001`), R820T tuner. 12C is 227.360 MHz, ensemble `SRG SSR D01`.
 AbracaDABra reported about 18.8 dB SNR; manual 20.7 dB works reliably here.
-Release mode is required for live processing on the tested machine.
+Live validation used release builds. An earlier debug build failed to keep up
+on this machine; debug throughput has not been remeasured after the allocation
+and copying optimizations. Release mode remains the documented way to run live
+reception.
 
 The earlier `eti-cmdline` prototype and subsequent Rust decoder both established
 EDI interoperability with DABlin. Native sources have been removed. The
-2026-11-03 review additionally checked:
+2026-11-03 review additionally checked the following. For both live gain tests,
+EDI was captured from the receiver over TCP and independently checked for AF
+CRC validity and CIF continuity. DABlin then decoded the captured EDI to PCM;
+EDInburgh was connected directly to the live endpoint at the same time. PCM
+output verifies audio decoding; these checks did not include subjective listening
+or a long-duration reception test.
 
 - Recorded 12C CU8 input through the refactored receiver: independent AF CRC,
   sequence, consecutive CIF count and FIG 0/0 alignment checks, with all 17
@@ -126,10 +212,13 @@ EDI interoperability with DABlin. Native sources have been removed. The
   495 consecutive EDI frames, all 17 subchannels, and 2,227,200 PCM bytes
   (11.6 s) from DABlin. The controller retained 20.7 dB because decoding was
   already reliable; it did not increase gain merely to raise the ADC level.
-- Regression tests cover counter loss/wrap, FIC/MSC delay, configuration changes,
-  metadata expiry, EEP/UEP, gain decisions/settling, fragmented/truncated input,
-  and TCP delivery/shutdown. Optional recorded IQ and ETI tests have explicit
+- All 57 regular tests passed, along with Clippy with warnings denied and
+  formatting checks. Regression tests cover counter loss/wrap, FIC/MSC delay,
+  configuration changes, metadata expiry, EEP/UEP, gain decisions/settling,
+  fragmented/truncated input, and TCP delivery/shutdown. Both optional recorded
+  IQ and ETI tests were also run explicitly and passed. They require local
   fixture environment variables and are ignored in normal `cargo test` runs.
+  Reproduction commands are in [README.md](README.md#checks).
 
 Earlier EDInburgh runs reported five AU CRC mismatches. These were not reproduced
 in the software-AGC test; no single cause has been established. Longer reception,
@@ -137,11 +226,44 @@ other ensembles, changing interference and recovery after physical signal loss
 remain useful validation. Unit tests exercise reconfiguration boundaries; a live
 on-air multiplex reconfiguration has not been observed in this review.
 
+## Scan validation (2026-11-03)
+
+The recorded-IQ regression compares the FIC-only probe with normal reception
+on the same 12C capture. Ensemble ID, label, valid/invalid FIB counts match;
+the probe emits no MSC CIFs while the normal receiver does.
+
+A complete live `--scan --gain-auto` sweep opened the dongle once and processed
+all 38 blocks. It exited successfully and found:
+
+| Block | Frequency | Ensemble ID | Label | FIC CRC during probe |
+| --- | --- | --- | --- | --- |
+| 7A | 188.928 MHz | 0x4201 | SMC D03 N-CH | 83.9% |
+| 7D | 194.064 MHz | 0x4200 | SMC D02 | 94.0% |
+| 9D | 208.064 MHz | 0x4401 | DIG D04 - ZH | 73.9% |
+| 12C | 227.360 MHz | 0x4001 | SRG SSR D01 | 63.6% |
+
+These percentages include acquisition and gain adjustments, not just reception
+after settling. The scan establishes signalling discovery, not audio quality or
+that every weak ensemble in range was found. Most quiet blocks used their full
+four-second extended budget as gain increased; allow a few minutes for a full
+automatic-gain sweep. Tests also cover CRC-invalid signalling, duplicate or
+conflicting identities, counter wrap/backtracking, missing labels, quiet/noise
+input, bounded deadlines, CLI conflicts, and preserving a separate result per
+frequency. Live retuning checked that empty blocks did not retain a previous
+block's ensemble.
+
+With scan support added, all 69 regular tests, the three optional recorded-IQ /
+ETI / FIC-probe regressions, Clippy with warnings denied, and formatting checks
+passed. A final normal-reception check after the shared SDR/IQ refactor tuned
+12C at fixed 20.7 dB and delivered 489 consecutive EDI frames with all 17
+subchannels and no CIF gaps. DABlin decoded 2,135,040 PCM bytes (11.12 s), and
+EDInburgh consumed the same live endpoint.
+
 ## Other tooling considered
 
 | Project | Role |
 | --- | --- |
 | [Opendigitalradio/dablin](https://github.com/Opendigitalradio/dablin) | Independent EDI/ETI and audio validation. |
 | [Opendigitalradio/etisnoop](https://github.com/Opendigitalradio/etisnoop) | ETI/FIC/subchannel inspection. |
-| [Opendigitalradio/dabtools](https://github.com/Opendigitalradio/dabtools) | Earlier receiver trial; unmaintained and did not synchronize reliably here. |
+| [Opendigitalradio/dabtools](https://github.com/Opendigitalradio/dabtools) | Earlier receiver trial; did not synchronize reliably here. |
 | [JvanKatwijk/eti-stuff](https://github.com/JvanKatwijk/eti-stuff) | Former `eti-cmdline` prototype, replaced by the extracted Rust stages. |

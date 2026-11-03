@@ -2,7 +2,8 @@
 
 `edinburgh-air-receiver` receives a DAB Mode I ensemble with an RTL-SDR and
 serves all decoded subchannels as EDI Application Frames over TCP. Existing
-EDInburgh consumers can connect to that endpoint.
+EDInburgh consumers can connect to that endpoint. Scan mode discovers ensembles
+across Band III.
 
 OFDM/FIC/MSC decoding is in Rust, adapted from `xoolive/desperado`'s `dabradio`.
 The `rs-rtl` driver uses `nusb`; no C/C++ project or system `librtlsdr` build is
@@ -28,6 +29,46 @@ edinburgh --addr 127.0.0.1:9201
 nc 127.0.0.1 9201 | dablin_gtk -f edi
 ```
 
+## Scan for ensembles
+
+```sh
+cargo run --release -- --scan --gain-auto
+```
+
+This scans the 38 blocks in the built-in Band III table (5A–13F), prints each
+discovered ensemble, and exits. Results go to stdout as a table containing the
+block, frequency, ensemble ID, FIC CRC success percentage, and ensemble label.
+Progress goes to stderr through tracing; gain configuration and adjustments
+are debug-level events available with `-v`. The same ensemble on different
+frequencies gets a separate row for each block. A confirmed ensemble without
+a received label is still reported. At the end, a summary repeats all discovered
+ensembles together in one table, or reports that none were found.
+
+The base timeout is two seconds per block. The first candidate or a gain change
+can extend that timeout, capped at four seconds per block. A confirmed ensemble
+with a label can finish earlier, after at least one second and one second since
+the last gain change. Retuning and stream shutdown add some overhead. A sweep
+can therefore take a few minutes, particularly with automatic gain on quiet
+blocks. Increase the timeout for weak reception or slower gain convergence:
+
+```sh
+cargo run --release -- --scan --gain-auto --scan-dwell 3
+```
+
+`--scan-dwell` accepts 0.5–30 seconds; its extension cap is twice the requested
+value. `--gain-db` retains its usual meaning: fixed gain, or the starting gain
+with `--gain-auto`. The tuner, decoder and software gain state are reset for
+each block, and queued samples from the previous block are discarded.
+
+Scan mode uses OFDM/FIC signalling to identify ensembles. It does not decode
+MSC or validate audio playback. The FIC percentage describes decoded FIB CRCs
+during that probe, including acquisition; it is not an RF level or SNR reading.
+Select a discovered block with `--channel` for normal EDI reception.
+
+The scan does not open an EDI listener. `--scan` cannot be combined with an
+explicit `--channel`, `--listen`, `--iq-file`, or `--eti-file`. Each result is
+flushed immediately, so results already printed remain available if interrupted.
+
 ## Automatic gain
 
 ```sh
@@ -48,7 +89,7 @@ Use `-v` for receiver and gain-control details. `RUST_LOG` overrides the log
 filter, for example:
 
 ```sh
-RUST_LOG=info,edinburgh_air_receiver::gain=debug cargo run --release -- --gain-auto
+RUST_LOG=info,edinburgh_air_receiver=debug cargo run --release -- --gain-auto
 ```
 
 Logs go to stderr. Progress reports every five seconds include IQ processing
@@ -90,4 +131,5 @@ Tests requiring local RF captures are ignored by default. Run them explicitly:
 ```sh
 AIR_RECEIVER_ETI_FIXTURE=/path/to/capture.eti cargo test --test real_eti -- --ignored
 AIR_RECEIVER_IQ_FIXTURE=/path/to/stable.cu8 cargo test --release --test real_iq -- --ignored
+AIR_RECEIVER_IQ_FIXTURE=/path/to/stable.cu8 cargo test --release --test real_scan -- --ignored
 ```

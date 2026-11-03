@@ -1,16 +1,25 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use edinburgh_air_receiver::dab::constants::channel_frequency;
 
-/// Receive a DAB ensemble from RTL-SDR and serve it as EDI over TCP.
+/// Receive DAB from RTL-SDR and serve EDI over TCP, or scan for ensembles.
 #[derive(Debug, Parser)]
 #[command(version, about, long_about = None)]
 pub struct Args {
     /// Verbose logging
     #[arg(long, short = 'v')]
     pub verbose: bool,
+
+    /// Scan Band III for ensembles and exit
+    #[arg(long, conflicts_with_all = ["channel", "listen", "eti_file", "iq_file"])]
+    pub scan: bool,
+
+    /// Base scan timeout per block in seconds; activity may extend it up to twice this
+    #[arg(long, value_name = "SECONDS", default_value = "2", value_parser = parse_scan_dwell, requires = "scan")]
+    pub scan_dwell: Duration,
 
     /// DAB Band III channel to receive
     #[arg(long, default_value = "12C", value_parser = parse_channel)]
@@ -51,6 +60,16 @@ fn parse_channel(value: &str) -> Result<String, String> {
     }
 }
 
+fn parse_scan_dwell(value: &str) -> Result<Duration, String> {
+    let seconds: f64 = value
+        .parse()
+        .map_err(|_| "scan dwell must be a number between 0.5 and 30 seconds")?;
+    if !seconds.is_finite() || !(0.5..=30.0).contains(&seconds) {
+        return Err("scan dwell must be between 0.5 and 30 seconds".into());
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
+
 fn parse_gain_db(value: &str) -> Result<i32, String> {
     let gain: f64 = value
         .parse()
@@ -79,6 +98,42 @@ mod tests {
         assert!(args.gain_auto);
         assert_eq!(args.channel, "9D");
         assert_eq!(args.gain_tenths_db, 207);
+    }
+
+    #[test]
+    fn scans_with_default_receive_options_and_explicit_starting_gain() {
+        let args = Args::try_parse_from([
+            "air-receiver",
+            "--scan",
+            "--gain-auto",
+            "--gain-db",
+            "29.7",
+            "--scan-dwell",
+            "3",
+        ])
+        .unwrap();
+        assert!(args.scan && args.gain_auto);
+        assert_eq!(args.gain_tenths_db, 297);
+        assert_eq!(args.scan_dwell, Duration::from_secs(3));
+        assert!(!Args::try_parse_from(["air-receiver"]).unwrap().scan);
+    }
+
+    #[test]
+    fn rejects_scan_with_receive_sources_or_explicit_channel_and_listener() {
+        for option in ["--channel", "--listen", "--eti-file", "--iq-file"] {
+            let value = match option {
+                "--channel" => "12C",
+                "--listen" => "127.0.0.1:9201",
+                _ => "capture",
+            };
+            assert!(Args::try_parse_from(["air-receiver", "--scan", option, value]).is_err());
+        }
+        assert!(Args::try_parse_from(["air-receiver", "--scan-dwell", "2"]).is_err());
+        for value in ["0", "NaN", "inf", "31"] {
+            assert!(
+                Args::try_parse_from(["air-receiver", "--scan", "--scan-dwell", value]).is_err()
+            );
+        }
     }
 
     #[test]

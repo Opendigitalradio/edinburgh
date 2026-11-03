@@ -6,6 +6,8 @@
 //!
 //! - **[`handler`]** — orchestrates depuncturing → Viterbi → FIB parsing per frame
 //! - **[`fib`]** — parses Fast Information Blocks (FIGs) into structured metadata
+//! - **[`probe`]** — confirms ensemble identity and label without MSC decoding
 
 pub mod fib;
 pub mod handler;
+pub mod probe;

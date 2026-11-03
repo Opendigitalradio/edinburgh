@@ -72,16 +72,31 @@ fn figures(fib: &[u8; 32]) -> impl Iterator<Item = (u8, &[u8])> {
     })
 }
 
-/// Read a current-ensemble FIG 0/0 counter. Call only on a CRC-valid FIB.
-pub fn fic_cif_count(fib: &[u8; 32]) -> Option<u16> {
+/// A current-ensemble FIG 0/0 announcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnsembleAnnouncement {
+    pub ensemble_id: u16,
+    pub cif_count: u16,
+}
+
+/// Read current ensemble identity and counter. Call only on a CRC-valid FIB.
+pub fn ensemble_announcement(fib: &[u8; 32]) -> Option<EnsembleAnnouncement> {
     figures(fib).find_map(|(kind, data)| {
         if kind != 0 || data.len() < 5 || data[0] != 0 {
             return None;
         }
         let high = u16::from(data[3] & 0x1f);
         let low = u16::from(data[4]);
-        (high < 20 && low < 250).then_some(high * 250 + low)
+        (high < 20 && low < 250).then_some(EnsembleAnnouncement {
+            ensemble_id: u16::from_be_bytes([data[1], data[2]]),
+            cif_count: high * 250 + low,
+        })
     })
+}
+
+/// Read a current-ensemble FIG 0/0 counter. Call only on a CRC-valid FIB.
+pub fn fic_cif_count(fib: &[u8; 32]) -> Option<u16> {
+    ensemble_announcement(fib).map(|announcement| announcement.cif_count)
 }
 
 impl EnsembleInfo {
