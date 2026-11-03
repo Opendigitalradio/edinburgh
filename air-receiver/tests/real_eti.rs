@@ -4,6 +4,7 @@ use std::io::Read;
 use edinburgh_air_receiver::eti::{self, EdiEncoder, ETI_FRAME_SIZE};
 
 #[test]
+#[ignore = "requires AIR_RECEIVER_ETI_FIXTURE pointing to a local ETI(NI) capture"]
 fn decodes_captured_12c_eti_and_emits_well_framed_edi() {
     let path = std::env::var("AIR_RECEIVER_ETI_FIXTURE")
         .expect("set AIR_RECEIVER_ETI_FIXTURE to a local ETI(NI) capture");
@@ -38,9 +39,9 @@ fn decodes_captured_12c_eti_and_emits_well_framed_edi() {
         }
     }
 
-    assert_eq!(frames, 317);
+    assert!(frames > 0, "empty ETI capture");
     assert!(
-        parsed > 300,
+        parsed * 100 >= frames * 95,
         "only {parsed}/{frames} ETI frames passed checks"
     );
     assert!(saw_edi);

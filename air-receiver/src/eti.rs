@@ -64,6 +64,9 @@ pub fn parse(frame: &[u8; ETI_FRAME_SIZE]) -> Result<EtiFrame<'_>, Error> {
         return Err(Error::InvalidSync);
     }
     let frame_count = frame[4];
+    if frame_count >= 250 {
+        return Err(Error::InvalidHeader);
+    }
     let fic_present = frame[5] & 0x80 != 0;
     let stream_count = usize::from(frame[5] & 0x7f);
     let frame_phase = frame[6] >> 5;
@@ -128,34 +131,26 @@ pub fn parse(frame: &[u8; ETI_FRAME_SIZE]) -> Result<EtiFrame<'_>, Error> {
 }
 
 fn fig_cif_high(fic: &[u8], frame_count: u8) -> Option<u8> {
-    for fib in fic.chunks_exact(32) {
-        let mut offset = 0;
-        while offset < 30 {
-            let header = fib[offset];
-            if header == 0xff {
-                break;
-            }
-            let length = usize::from(header & 0x1f);
-            if length == 0 || offset + 1 + length > 30 {
-                break;
-            }
-            if header >> 5 == 0
-                && length >= 5
-                && fib[offset + 1] & 0x1f == 0
-                && fib[offset + 5] == frame_count
-            {
-                return Some(fib[offset + 4] & 0x1f);
-            }
-            offset += 1 + length;
-        }
-    }
-    None
+    fic.as_chunks::<32>()
+        .0
+        .iter()
+        .filter(|fib| crate::dab::constants::fib_crc_valid(*fib))
+        .filter_map(crate::dab::fic::fib::fic_cif_count)
+        .find(|count| count % 250 == u16::from(frame_count))
+        .map(|count| (count / 250) as u8)
 }
 
 fn add_tag(payload: &mut Vec<u8>, name: [u8; 4], value: &[u8]) {
     payload.extend_from_slice(&name);
     payload.extend_from_slice(&((value.len() * 8) as u32).to_be_bytes());
     payload.extend_from_slice(value);
+}
+
+struct EdiHeader {
+    cif_count: u16,
+    frame_phase: u8,
+    status: u8,
+    mnsc: [u8; 2],
 }
 
 #[derive(Debug, Default)]
@@ -182,11 +177,12 @@ impl EdiEncoder {
         self.last_frame_count = Some(eti.frame_count);
 
         self.encode_parts(
-            eti.frame_count,
-            self.cif_high,
-            eti.frame_phase,
-            eti.status,
-            eti.mnsc,
+            EdiHeader {
+                cif_count: u16::from(self.cif_high) * 250 + u16::from(eti.frame_count),
+                frame_phase: eti.frame_phase,
+                status: eti.status,
+                mnsc: eti.mnsc,
+            },
             eti.fic,
             &eti.subchannels,
         )
@@ -202,11 +198,12 @@ impl EdiEncoder {
         self.cif_high = ((cif_count / 250) % 20) as u8;
         self.last_frame_count = Some((cif_count % 250) as u8);
         self.encode_parts(
-            (cif_count % 250) as u8,
-            self.cif_high,
-            (cif_count % 8) as u8,
-            0xff,
-            [0xff; 2],
+            EdiHeader {
+                cif_count: cif_count % 5000,
+                frame_phase: (cif_count % 8) as u8,
+                status: 0xff,
+                mnsc: [0xff; 2],
+            },
             fic,
             subchannels,
         )
@@ -214,11 +211,7 @@ impl EdiEncoder {
 
     fn encode_parts(
         &mut self,
-        frame_count: u8,
-        cif_high: u8,
-        frame_phase: u8,
-        status: u8,
-        mnsc: [u8; 2],
+        header: EdiHeader,
         fic: &[u8],
         subchannels: &[Subchannel<'_>],
     ) -> Vec<u8> {
@@ -226,11 +219,11 @@ impl EdiEncoder {
         add_tag(&mut tags, *b"*ptr", b"DETI\0\0\0\0");
 
         let mut deti = Vec::with_capacity(6 + fic.len());
-        deti.push(0x40 | cif_high);
-        deti.push(frame_count);
-        deti.push(status);
-        deti.push((1 << 6) | (frame_phase << 3));
-        deti.extend_from_slice(&mnsc);
+        deti.push(0x40 | (header.cif_count / 250) as u8);
+        deti.push((header.cif_count % 250) as u8);
+        deti.push(header.status);
+        deti.push((1 << 6) | (header.frame_phase << 3));
+        deti.extend_from_slice(&header.mnsc);
         deti.extend_from_slice(fic);
         add_tag(&mut tags, *b"deti", &deti);
 
@@ -266,6 +259,21 @@ mod tests {
     #[test]
     fn rejects_invalid_sync() {
         assert_eq!(parse(&[0; ETI_FRAME_SIZE]).unwrap_err(), Error::InvalidSync);
+    }
+
+    #[test]
+    fn ignores_bad_crc_or_other_ensemble_counters_when_reconstructing_eti_clock() {
+        let mut fic = [0xff; 96];
+        fic[..6].copy_from_slice(&[5, 0, 0x40, 1, 19, 249]);
+        let crc = crc16(&fic[..30]);
+        fic[30..32].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(fig_cif_high(&fic, 249), Some(19));
+        fic[6] ^= 1;
+        assert_eq!(fig_cif_high(&fic, 249), None);
+        fic[1] = 0x40;
+        let crc = crc16(&fic[..30]);
+        fic[30..32].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(fig_cif_high(&fic, 249), None);
     }
 
     #[test]

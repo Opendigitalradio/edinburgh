@@ -15,7 +15,7 @@ use rustfft::{Fft, FftPlanner};
 use std::f32::consts::PI;
 use std::sync::Arc;
 
-use tracing::{debug, trace};
+use tracing::trace;
 
 /// Search range for coarse frequency estimation (in carriers).
 /// Matches welle.io's `#define SEARCH_RANGE (2 * 36)`.
@@ -30,8 +30,9 @@ const CORRELATION_LENGTH: usize = 24;
 /// `symbols[0]` = Phase Reference Symbol (PRS), `symbols[1..=75]` = data symbols.
 pub struct OfdmFrame {
     pub symbols: Vec<Vec<Complex<f32>>>,
-    #[allow(dead_code)] // semantically useful, not yet consumed
     pub coarse_freq_offset: i32, // in carriers
+    /// First frame after initial acquisition or a loss of synchronization.
+    pub starts_new_stream: bool,
 }
 
 /// OFDM processor state machine.
@@ -91,6 +92,12 @@ pub struct OfdmProcessor {
     warmup_done: bool,
     /// Total number of samples consumed (for warm-up tracking).
     samples_consumed: usize,
+}
+
+impl Default for OfdmProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OfdmProcessor {
@@ -373,7 +380,7 @@ impl OfdmProcessor {
         // Require the best to be clearly better than the second-best
         // and have a reasonable absolute SNR
         if best_snr > 5.0 && (second_snr < 1.0 || best_snr > second_snr * 1.5) {
-            debug!(
+            trace!(
                 best_offset,
                 best_snr = format!("{:.1}", best_snr),
                 second_snr = format!("{:.1}", second_snr),
@@ -381,7 +388,7 @@ impl OfdmProcessor {
             );
             Some(best_offset)
         } else {
-            debug!(
+            trace!(
                 best_snr = format!("{:.1}", best_snr),
                 second_snr = format!("{:.1}", second_snr),
                 "brute_force_coarse_search: inconclusive"
@@ -428,7 +435,7 @@ impl OfdmProcessor {
             // Convert accumulated sum to mean L1 norm per sample.
             self.s_level /= self.samples_consumed as f32;
             self.warmup_done = true;
-            debug!(
+            trace!(
                 s_level = format!("{:.4}", self.s_level),
                 warmup_samples = self.samples_consumed,
                 "AGC warm-up complete"
@@ -495,10 +502,10 @@ impl OfdmProcessor {
                             // to prevent catastrophic divergence while still covering
                             // any realistic tuner frequency offset.
                             if middle_offset != 0 && middle_offset.abs() <= 5 {
-                                debug!(middle_offset, "Initial coarse freq from getMiddle");
+                                trace!(middle_offset, "Initial coarse freq from getMiddle");
                                 self.coarse_freq_carriers += middle_offset;
                             } else if middle_offset.abs() > 5 {
-                                debug!(
+                                trace!(
                                     middle_offset,
                                     "getMiddle implausible, trying brute-force PRS search"
                                 );
@@ -512,7 +519,7 @@ impl OfdmProcessor {
                                     &self.ifft,
                                 );
                                 if let Some(offset) = best {
-                                    debug!(offset, "Brute-force PRS search found coarse offset");
+                                    trace!(offset, "Brute-force PRS search found coarse offset");
                                     self.coarse_freq_carriers += offset;
                                 }
                             }
@@ -522,7 +529,7 @@ impl OfdmProcessor {
 
                     // Use PRS correlation to find exact timing
                     let (prs_start, prs_snr) = self.find_prs_start();
-                    debug!(
+                    trace!(
                         prs_start,
                         prs_snr = format!("{:.2}", prs_snr),
                         from_null_detect = self.from_null_detect,
@@ -542,7 +549,7 @@ impl OfdmProcessor {
                         // Initial sync - use PRS correlation result
                         // If prs_start < 0, we've already passed the PRS useful start — re-acquire.
                         if prs_snr < 5.0 || best_lag.abs() > 1500 || prs_start < 0 {
-                            debug!(
+                            trace!(
                                 snr = format!("{:.2}", prs_snr),
                                 best_lag,
                                 prs_start,
@@ -578,7 +585,7 @@ impl OfdmProcessor {
                             // re-acquisition after several consecutive failures.
                             self.prs_fail_count += 1;
                             if self.prs_fail_count >= 5 {
-                                debug!(
+                                trace!(
                                     snr = format!("{:.1}", prs_snr),
                                     best_lag,
                                     consecutive = self.prs_fail_count,
@@ -588,7 +595,7 @@ impl OfdmProcessor {
                                 self.state = SyncState::NeedNullDetect;
                                 continue;
                             }
-                            debug!(
+                            trace!(
                                 snr = format!("{:.1}", prs_snr),
                                 best_lag,
                                 consecutive = self.prs_fail_count,
@@ -643,7 +650,7 @@ impl OfdmProcessor {
                             buffer_len_before = self.buffer.len(),
                             "Draining frame data"
                         );
-                        debug!(
+                        trace!(
                             frame = self.frame_count,
                             coarse_offset = frame.coarse_freq_offset,
                             "produced frame"
@@ -657,7 +664,7 @@ impl OfdmProcessor {
                         self.state = SyncState::NeedNullSkip;
                         // Continue to process NeedNullSkip state
                     } else {
-                        debug!("process_frame returned None, re-acquiring");
+                        trace!("process_frame returned None, re-acquiring");
                         self.state = SyncState::NeedNullDetect;
                     }
                 }
@@ -812,7 +819,7 @@ impl OfdmProcessor {
                 "Freq estimation"
             );
 
-            debug!(
+            trace!(
                 coarse_est = coarse,
                 prs_snr = format!("{:.1}", self.last_prs_snr),
                 frame = self.frame_count,
@@ -840,9 +847,10 @@ impl OfdmProcessor {
                 // coarse beyond ±35 carriers (35 kHz), matching welle.io.
                 let new_coarse = self.coarse_freq_carriers + coarse;
                 if new_coarse.abs() <= 35 {
-                    debug!(
+                    trace!(
                         correction = coarse,
-                        new_coarse, "applying coarse freq correction"
+                        new_coarse,
+                        "applying coarse freq correction"
                     );
                     self.coarse_freq_carriers = new_coarse;
                 }
@@ -877,28 +885,11 @@ impl OfdmProcessor {
             Some(OfdmFrame {
                 symbols,
                 coarse_freq_offset: self.coarse_freq_carriers,
+                starts_new_stream: self.from_null_detect,
             })
         } else {
             None
         }
-    }
-
-    /// Compute PRS correlation magnitude-squared at a specific carrier offset.
-    #[allow(dead_code)] // Retained for testing; production uses phase-diff method
-    fn correlate_prs_at_offset(&self, prs_spectrum: &[Complex<f32>], offset: i32) -> f32 {
-        let mut corr = Complex::new(0.0f32, 0.0);
-        for k in 1..=(K / 2) as i32 {
-            let pos_bin = k + offset;
-            if pos_bin > 0 && (pos_bin as usize) < T_U {
-                corr += prs_spectrum[pos_bin as usize] * self.prs_ref_conj[k as usize];
-            }
-            let neg_bin = T_U as i32 - k + offset;
-            if neg_bin > 0 && (neg_bin as usize) < T_U {
-                corr +=
-                    prs_spectrum[neg_bin as usize] * self.prs_ref_conj[(T_U as i32 - k) as usize];
-            }
-        }
-        corr.norm_sqr()
     }
 
     /// Find the exact start of the PRS useful part using IFFT-based correlation.
@@ -978,7 +969,7 @@ impl OfdmProcessor {
             "find_prs_start"
         );
 
-        debug!(
+        trace!(
             buf = self.buffer.len(),
             win_power = format!("{:.4}", window_power),
             best_lag,
@@ -1055,9 +1046,10 @@ impl OfdmProcessor {
 
             if counter > T_F as u32 {
                 // Hopeless — no null found in one full frame
-                debug!(
+                trace!(
                     s_level = format!("{:.4}", self.s_level),
-                    counter, "null detect: no null dip found"
+                    counter,
+                    "null detect: no null dip found"
                 );
                 // Discard some samples and try again
                 let discard = self.buffer.len().min(T_F / 2);
@@ -1109,7 +1101,7 @@ impl OfdmProcessor {
                 // are clearly false triggers on noise.
                 let min_null_len = (T_NULL / 2) as u32;
                 if null_counter < min_null_len {
-                    debug!(
+                    trace!(
                         null_start = null_start_pos,
                         null_len = null_counter,
                         min_null_len,
@@ -1124,7 +1116,7 @@ impl OfdmProcessor {
                     return false;
                 }
 
-                debug!(
+                trace!(
                     null_start = null_start_pos,
                     null_end = pos,
                     null_len = null_counter,
@@ -1140,9 +1132,10 @@ impl OfdmProcessor {
 
             if null_counter > (T_NULL + T_NULL / 4) as u32 {
                 // Null period too long — probably not a real null
-                debug!(
+                trace!(
                     null_start = null_start_pos,
-                    null_counter, "null detect: null period too long, re-syncing"
+                    null_counter,
+                    "null detect: null period too long, re-syncing"
                 );
                 let discard = self.buffer.len().min(T_F / 2);
                 self.buffer.drain(..discard);

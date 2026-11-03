@@ -21,9 +21,7 @@ pub const FIB_LENGTH: usize = 32; // bytes per FIB (30 data + 2 CRC)
 pub const FIB_CRC_LENGTH: usize = 2;
 
 // CIF parameters (used by MSC decoding)
-#[allow(dead_code)]
 pub const CIFS_PER_FRAME: usize = 4; // Common Interleaved Frames per transmission frame
-#[allow(dead_code)]
 pub const CU_SIZE: usize = 64; // bits per Capacity Unit
 
 pub const BAND_III_MIN_HZ: u32 = 174_928_000;

@@ -1,0 +1,107 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::Parser;
+use edinburgh_air_receiver::dab::constants::channel_frequency;
+
+/// Receive a DAB ensemble from RTL-SDR and serve it as EDI over TCP.
+#[derive(Debug, Parser)]
+#[command(version, about, long_about = None)]
+pub struct Args {
+    /// Verbose logging
+    #[arg(long, short = 'v')]
+    pub verbose: bool,
+
+    /// DAB Band III channel to receive
+    #[arg(long, default_value = "12C", value_parser = parse_channel)]
+    pub channel: String,
+
+    /// Manual tuner gain in dB, or the initial gain with --gain-auto
+    #[arg(
+        long = "gain-db",
+        value_name = "DB",
+        default_value = "20.7",
+        value_parser = parse_gain_db
+    )]
+    pub gain_tenths_db: i32,
+
+    /// Adjust tuner gain in software using IQ level, clipping, and FIC quality
+    #[arg(long)]
+    pub gain_auto: bool,
+
+    /// EDI/TCP listen address
+    #[arg(long, default_value = "127.0.0.1:9201", value_name = "ADDR")]
+    pub listen: SocketAddr,
+
+    /// Replay ETI(NI) input instead of receiving from an SDR
+    #[arg(long, value_name = "PATH", conflicts_with = "iq_file")]
+    pub eti_file: Option<PathBuf>,
+
+    /// Demodulate raw unsigned 8-bit RTL-SDR IQ input (2.048 MS/s)
+    #[arg(long, value_name = "PATH", conflicts_with = "eti_file")]
+    pub iq_file: Option<PathBuf>,
+}
+
+fn parse_channel(value: &str) -> Result<String, String> {
+    let channel = value.trim().to_ascii_uppercase();
+    if channel_frequency(&channel).is_some() {
+        Ok(channel)
+    } else {
+        Err(format!("unknown DAB Band III channel: {value}"))
+    }
+}
+
+fn parse_gain_db(value: &str) -> Result<i32, String> {
+    let gain: f64 = value
+        .parse()
+        .map_err(|_| "gain must be a number between 0 and 60 dB".to_string())?;
+    if !gain.is_finite() || !(0.0..=60.0).contains(&gain) {
+        return Err("gain must be between 0 and 60 dB".into());
+    }
+    Ok((gain * 10.0).round() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_automatic_gain_with_an_explicit_starting_gain() {
+        let args = Args::try_parse_from([
+            "air-receiver",
+            "--gain-auto",
+            "--channel",
+            "9d",
+            "--gain-db",
+            "20.7",
+        ])
+        .unwrap();
+        assert!(args.gain_auto);
+        assert_eq!(args.channel, "9D");
+        assert_eq!(args.gain_tenths_db, 207);
+    }
+
+    #[test]
+    fn rejects_conflicting_sources() {
+        assert!(Args::try_parse_from([
+            "air-receiver",
+            "--eti-file",
+            "input.eti",
+            "--iq-file",
+            "input.cu8"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_nonfinite_gain_and_invalid_channels_or_addresses() {
+        for options in [
+            ["--gain-db", "NaN"],
+            ["--gain-db", "61"],
+            ["--channel", "42Z"],
+            ["--listen", "invalid"],
+        ] {
+            assert!(Args::try_parse_from(std::iter::once("air-receiver").chain(options)).is_err());
+        }
+    }
+}

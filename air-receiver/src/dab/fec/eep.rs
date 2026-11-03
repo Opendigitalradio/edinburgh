@@ -236,13 +236,20 @@ pub fn depuncture_fic(soft_bits: &[i8]) -> Vec<i8> {
 ///
 /// Reference: ETSI EN 300 401 §11.2, Tables 7/8, welle.io src/backend/eep-protection.cpp
 pub fn eep_params(bitrate: u16, protection_level: u8, eep_option: u8) -> Option<EepParams> {
+    if bitrate == 0
+        || !bitrate.is_multiple_of(8)
+        || (eep_option == 1 && !bitrate.is_multiple_of(32))
+    {
+        return None;
+    }
     let n = bitrate as i32 / 8; // n = bitrate/8 for EEP-A, bitrate/32 for EEP-B
 
     match eep_option {
         0 => {
             // EEP-A (option 0)
             let (l1, l2, pi1, pi2) = match protection_level {
-                0 => (6 * n - 3, 3, 24 - 1, 23 - 1),         // EEP 1-A
+                0 => (6 * n - 3, 3, 24 - 1, 23 - 1), // EEP 1-A
+                1 if bitrate == 8 => (5, 1, 13 - 1, 12 - 1),
                 1 => (2 * n - 3, 4 * n + 3, 14 - 1, 13 - 1), // EEP 2-A
                 2 => (6 * n - 3, 3, 8 - 1, 7 - 1),           // EEP 3-A
                 3 => (4 * n - 3, 2 * n + 3, 3 - 1, 2 - 1),   // EEP 4-A
@@ -447,6 +454,18 @@ mod tests {
         // PI_16 and PI_15 should match the P_CODES entries
         assert_eq!(PI_16, P_CODES[15]);
         assert_eq!(PI_15, P_CODES[14]);
+    }
+
+    #[test]
+    fn supports_the_special_eight_kbps_eep_two_a_profile() {
+        let params = eep_params(8, 1, 0).unwrap();
+        assert_eq!(
+            (params.l1, params.l2, params.pi1_index, params.pi2_index),
+            (5, 1, 12, 11)
+        );
+        assert_eq!(msc_punctured_size(&params), 8 * 64);
+        assert!(eep_params(9, 1, 0).is_none());
+        assert!(eep_params(16, 1, 1).is_none());
     }
 
     #[test]

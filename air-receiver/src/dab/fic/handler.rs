@@ -1,219 +1,61 @@
-//! FIC (Fast Information Channel) handler.
-//!
-//! Takes DQPSK-decoded soft bits from the first 3 data symbols of each OFDM frame,
-//! runs depuncturing + Viterbi decoding + energy dispersal, and produces FIBs (Fast
-//! Information Blocks) of 32 bytes each.
-//!
-//! In Mode I, each frame provides 3 OFDM symbols × 3072 soft bits = 9216 total.
-//! These are split into 4 sub-blocks of 2304 punctured soft bits each.
-//! Each sub-block decodes to 768 data bits = 3 FIBs of 256 bits.
-//! Total: 4 sub-blocks × 3 FIBs = 12 FIBs per frame.
-//!
-//! Reference: ETSI EN 300 401 §5.2, §11.1, welle.io src/backend/fic-handler.cpp
+//! FIC depuncturing, convolutional decoding, energy dispersal, and FIB CRCs.
 
-use crate::dab::constants::*;
+use crate::dab::constants::{fib_crc_valid, FIB_LENGTH, FIC_SYMBOLS, K};
 use crate::dab::fec;
-use tracing::{debug, trace};
+use tracing::trace;
 
-/// Size of one FIC sub-block after puncturing (transmitted soft bits).
 const FIC_SUBBLOCK_SIZE: usize = 2304;
-
-// Debug: log when this is the first frame
-static FIRST_FIC_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Number of data bits per sub-block after Viterbi decoding (3 FIBs × 256 bits).
 const FIC_DECODED_BITS: usize = 768;
 
-/// CRC-16-CCITT check on individual bits (matching welle.io's check_CRC_bits).
-/// `bits` is a slice of 256 u8 values, each 0 or 1.
-/// Returns true if the CRC embedded in the last 16 bits is valid.
-#[allow(clippy::needless_range_loop)]
-fn check_crc_bits(bits: &[u8]) -> bool {
-    // CRC-CCITT polynomial x^16 + x^12 + x^5 + 1
-    // Represented as feedback taps (MSB..LSB of the 15 non-leading coefficients)
-    let crc_poly: [u8; 15] = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-    let mut b = [1u8; 16]; // init all ones
-
-    let size = bits.len();
-    for i in 0..size {
-        let mut d = bits[i];
-        // Invert the last 16 bits (CRC field)
-        if i >= size - 16 {
-            d ^= 1;
-        }
-
-        if (b[0] ^ d) == 1 {
-            for f in 0..15 {
-                b[f] = crc_poly[f] ^ b[f + 1];
-            }
-            b[15] = 1;
-        } else {
-            // Shift register left
-            for f in 0..15 {
-                b[f] = b[f + 1];
-            }
-            b[15] = 0;
-        }
-    }
-
-    let mut crc: u16 = 0;
-    for i in 0..16 {
-        crc |= (b[i] as u16) << i;
-    }
-    crc == 0
-}
-
-/// Process one frame's FIC data: 3 FIC symbols, each with 2*K = 3072 soft bits.
-///
-/// The 9216 soft bits are split into 4 sub-blocks of 2304 each. Each sub-block
-/// is independently depunctured, Viterbi-decoded, energy-dispersed, and split
-/// into 3 FIBs.
-///
-/// One decoded FIB and the result of its CRC check.
 #[derive(Debug, Clone, Copy)]
 pub struct DecodedFib {
     pub bytes: [u8; FIB_LENGTH],
     pub crc_valid: bool,
 }
 
-/// Process the FIC while preserving all 12 FIB positions in transmission
-/// order. Invalid CRCs remain available for transport; callers must only use
-/// CRC-valid blocks to update ensemble state.
-pub fn process_fic_blocks(fic_soft_bits: &[Vec<i8>]) -> Vec<DecodedFib> {
-    if fic_soft_bits.len() < FIC_SYMBOLS {
+/// Preserve all 12 FIB slots, including CRC-invalid blocks, in CIF order.
+/// Only CRC-valid blocks may update receiver configuration.
+pub fn process_fic_blocks(symbols: &[Vec<i8>]) -> Vec<DecodedFib> {
+    if symbols.len() != FIC_SYMBOLS || symbols.iter().any(|symbol| symbol.len() != K * 2) {
         return Vec::new();
     }
-
-    // Concatenate the 3 FIC symbols' soft bits into one flat buffer
-    let mut combined: Vec<i8> = Vec::with_capacity(FIC_SYMBOLS * K * 2);
-    for sym in fic_soft_bits.iter().take(FIC_SYMBOLS) {
-        combined.extend_from_slice(sym);
-    }
-
+    let combined: Vec<i8> = symbols.iter().flatten().copied().collect();
     let mut fibs = Vec::with_capacity(12);
-
-    // Process 4 sub-blocks of 2304 soft bits each
-    let n_subblocks = combined.len() / FIC_SUBBLOCK_SIZE;
-    for sb in 0..n_subblocks {
-        let start = sb * FIC_SUBBLOCK_SIZE;
-        let end = start + FIC_SUBBLOCK_SIZE;
-        if end > combined.len() {
-            break;
-        }
-
-        let subblock = &combined[start..end];
-
-        // Log first subblock soft bits for debugging (only once)
-        if sb == 0 && !FIRST_FIC_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let first_20: Vec<i8> = subblock[..20].to_vec();
-            debug!(first_20 = ?first_20, "First FIC subblock soft bits");
-        }
-
-        // Step 1: Depuncture (insert erasures at punctured positions) → 3096 soft bits
+    for subblock in combined.as_chunks::<FIC_SUBBLOCK_SIZE>().0 {
         let depunctured = fec::eep::depuncture_fic(subblock);
-
-        // Step 2: Viterbi decode → 774 hard bits (768 data + 6 tail)
-        // FIC uses tail-terminated convolutional code (6 tail bits drive encoder to state 0),
-        // so we trace back from state 0 for correct decoding of the last ~30 bits.
-        let (decoded_bits, path_metric) = fec::viterbi::viterbi_decode_state0(&depunctured);
-
-        // Debug: log Viterbi metric for FIC sub-blocks
-        let achievable: i32 = depunctured.iter().map(|&x| (x as i32).abs()).sum();
-        let metric_pct = if achievable > 0 {
-            path_metric as f64 / achievable as f64 * 100.0
-        } else {
-            0.0
-        };
-        debug!(
-            subblock = sb,
-            metric = path_metric,
-            achievable = achievable,
-            pct = format!("{:.1}", metric_pct),
-            "FIC Viterbi metric"
-        );
-
-        // Take only the 768 data bits (discard tail)
-        if decoded_bits.len() < FIC_DECODED_BITS {
-            fibs.extend((0..FIBS_PER_FIC).map(|_| DecodedFib {
-                bytes: [0; FIB_LENGTH],
-                crc_valid: false,
-            }));
+        let (mut bits, _) = fec::viterbi::viterbi_decode_state0(&depunctured);
+        if bits.len() < FIC_DECODED_BITS {
+            fibs.extend(
+                [DecodedFib {
+                    bytes: [0; FIB_LENGTH],
+                    crc_valid: false,
+                }; 3],
+            );
             continue;
         }
-        let mut data_bits: Vec<u8> = decoded_bits[..FIC_DECODED_BITS].to_vec();
-
-        // Step 3: Energy dispersal (PRBS de-scrambling) across all 768 bits
-        fec::energy_dispersal::energy_dispersal(&mut data_bits);
-
-        // Step 4: Split into 3 FIBs and check CRC
-        for fib_idx in 0..FIBS_PER_FIC {
-            let bit_start = fib_idx * 256;
-            let bit_end = bit_start + 256;
-            if bit_end > data_bits.len() {
-                break;
+        bits.truncate(FIC_DECODED_BITS);
+        fec::energy_dispersal::energy_dispersal(&mut bits);
+        for fib_bits in bits.as_chunks::<256>().0 {
+            let mut bytes = [0; FIB_LENGTH];
+            for (byte, bits) in bytes.iter_mut().zip(fib_bits.as_chunks::<8>().0) {
+                *byte = bits.iter().fold(0, |value, &bit| (value << 1) | bit);
             }
-
-            // Check CRC directly on bits (welle.io style)
-            let fib_bits = &data_bits[bit_start..bit_end];
-            let bit_crc_ok = check_crc_bits(fib_bits);
-
-            // Pack 256 bits into 32 bytes (MSB first)
-            let mut fib_bytes = [0u8; FIB_LENGTH];
-            for (byte_idx, fib_byte) in fib_bytes.iter_mut().enumerate() {
-                for bit_pos in 0..8 {
-                    let bit_idx = bit_start + byte_idx * 8 + bit_pos;
-                    if bit_idx < data_bits.len() && data_bits[bit_idx] == 1 {
-                        *fib_byte |= 1 << (7 - bit_pos);
-                    }
-                }
-            }
-
-            // Check CRC on packed bytes
-            let byte_crc_ok = crate::dab::constants::fib_crc_valid(&fib_bytes);
-
-            trace!(fib_idx, bit_crc_ok, byte_crc_ok, "FIB CRC check");
-
-            let crc_valid = bit_crc_ok || byte_crc_ok;
-            if crc_valid {
-                debug!(
-                    subblock = sb,
-                    fib_idx, bit_crc_ok, byte_crc_ok, "FIB CRC PASSED!"
-                );
-            }
-            fibs.push(DecodedFib {
-                bytes: fib_bytes,
-                crc_valid,
-            });
+            let crc_valid = fib_crc_valid(&bytes);
+            trace!(crc_valid, "FIB decoded");
+            fibs.push(DecodedFib { bytes, crc_valid });
         }
     }
-
     fibs
-}
-
-/// Process one frame's FIC and return only FIBs passing their CRC check.
-/// Kept as a convenience for consumers that do not transport invalid FIBs.
-pub fn process_fic(fic_soft_bits: &[Vec<i8>]) -> Vec<[u8; FIB_LENGTH]> {
-    process_fic_blocks(fic_soft_bits)
-        .into_iter()
-        .filter(|fib| fib.crc_valid)
-        .map(|fib| fib.bytes)
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// THE critical test: feed welle.io's KNOWN-GOOD 2304 soft bits (from a ficno=0
-    /// sub-block where CRC passed) through our entire pipeline:
-    ///   depuncture → Viterbi → energy dispersal → CRC check
-    ///
-    /// If this passes: our FEC pipeline is correct, and the bug is in OFDM/DQPSK sync.
-    /// If this fails: we have a bug in depuncturing, Viterbi, or energy dispersal.
     #[test]
-    fn test_welleio_known_good_soft_bits() {
-        // These 2304 i8 values were captured from welle.io's stderr output
-        // (WELLE_SUCCESS_RAWINPUT ficno=0) on a frame where all 3 FIB CRCs passed.
+    fn decodes_known_good_welleio_fic_soft_bits() {
+        // Independent 2304-soft-bit reference sub-block captured by upstream
+        // dabradio from welle.io. Repeat it to fill one Mode I FIC frame.
         let soft_bits: Vec<i8> = vec![
             -72, 97, 78, 99, -49, -91, 46, -96, 69, -68, 18, -70, -77, -16, -41, -60, 28, -7, 1,
             70, 68, -124, 14, 41, -50, -54, -102, -49, -51, 91, -20, 43, -36, -74, -66, 63, 92,
@@ -339,206 +181,15 @@ mod tests {
             -44, -12, -41, -45, 12, -55, 44, 55, 8, 35, 27, 42, -18, 72, 35, 65, -70, 82, 31, 92,
             -67, 89, 74, -65, -94, -44, -105, -91, -84,
         ];
-        assert_eq!(
-            soft_bits.len(),
-            2304,
-            "Expected 2304 soft bits from welle.io"
-        );
-
-        // Step 1: Depuncture → 3096 soft bits
-        let depunctured = fec::eep::depuncture_fic(&soft_bits);
-        assert_eq!(
-            depunctured.len(),
-            3096,
-            "Depuncturing should produce 3096 bits"
-        );
-
-        // Verify first few depunctured values match welle.io's WELLE_DEPUNCTURED output:
-        // -72 97 78 0 99 -49 -91 0 46 -96 69 0 -68 18 -70 0 ...
-        assert_eq!(depunctured[0], -72);
-        assert_eq!(depunctured[1], 97);
-        assert_eq!(depunctured[2], 78);
-        assert_eq!(
-            depunctured[3], 0,
-            "Position 3 should be erasure (PI_16 pattern [1,1,1,0])"
-        );
-        assert_eq!(depunctured[4], 99);
-        assert_eq!(depunctured[5], -49);
-        assert_eq!(depunctured[6], -91);
-        assert_eq!(depunctured[7], 0);
-
-        // Step 2: Viterbi decode → 774 hard bits
-        // Try both best-state and state-0 traceback
-        let (decoded_bits_best, path_metric_best) =
-            fec::viterbi::viterbi_decode_with_metric(&depunctured);
-        let (decoded_bits_s0, path_metric_s0) = fec::viterbi::viterbi_decode_state0(&depunctured);
-
-        assert_eq!(decoded_bits_best.len(), 774);
-        assert_eq!(decoded_bits_s0.len(), 774);
-
-        let achievable_max: i32 = depunctured.iter().map(|&x| (x as i32).abs()).sum();
-        eprintln!(
-            "  Viterbi best-state metric: {} / {} ({:.1}%)",
-            path_metric_best,
-            achievable_max,
-            path_metric_best as f64 / achievable_max as f64 * 100.0
-        );
-        eprintln!(
-            "  Viterbi state-0 metric: {} / {} ({:.1}%)",
-            path_metric_s0,
-            achievable_max,
-            path_metric_s0 as f64 / achievable_max as f64 * 100.0
-        );
-
-        // Count differences between the two traceback methods
-        let diff_count = decoded_bits_best
-            .iter()
-            .zip(decoded_bits_s0.iter())
-            .filter(|&(&a, &b)| a != b)
-            .count();
-        eprintln!(
-            "  Differences between best-state and state-0: {}",
-            diff_count
-        );
-
-        // Try both traceback methods
-        let mut crc_pass_count = 0;
-        for (label, decoded_bits, path_metric) in [
-            ("best-state", &decoded_bits_best, path_metric_best),
-            ("state-0", &decoded_bits_s0, path_metric_s0),
-        ] {
-            eprintln!("\n  === Traceback: {} (metric={}) ===", label, path_metric);
-
-            let mut data_bits: Vec<u8> = decoded_bits[..768].to_vec();
-            fec::energy_dispersal::energy_dispersal(&mut data_bits);
-
-            for fib_idx in 0..3 {
-                let fib_bits = &data_bits[fib_idx * 256..(fib_idx + 1) * 256];
-                let crc_ok = check_crc_bits(fib_bits);
-
-                let mut fib_bytes = [0u8; FIB_LENGTH];
-                for (byte_idx, fib_byte) in fib_bytes.iter_mut().enumerate() {
-                    for bit_pos in 0..8 {
-                        let bit_idx = fib_idx * 256 + byte_idx * 8 + bit_pos;
-                        if bit_idx < data_bits.len() && data_bits[bit_idx] == 1 {
-                            *fib_byte |= 1 << (7 - bit_pos);
-                        }
-                    }
-                }
-                let byte_crc_ok = crate::dab::constants::fib_crc_valid(&fib_bytes);
-
-                let hex: Vec<String> = fib_bytes.iter().map(|b| format!("{:02X}", b)).collect();
-                eprintln!(
-                    "  FIB {} CRC: bit={} byte={} | {}",
-                    fib_idx,
-                    if crc_ok { "PASS" } else { "FAIL" },
-                    if byte_crc_ok { "PASS" } else { "FAIL" },
-                    hex.join(" ")
-                );
-
-                if crc_ok || byte_crc_ok {
-                    crc_pass_count += 1;
-                }
-            }
-
-            // Also try without energy dispersal
-            let data_bits_no_ed: Vec<u8> = decoded_bits[..768].to_vec();
-            for fib_idx in 0..3 {
-                let fib_bits = &data_bits_no_ed[fib_idx * 256..(fib_idx + 1) * 256];
-                let crc_ok = check_crc_bits(fib_bits);
-                if crc_ok {
-                    eprintln!("  FIB {} CRC PASS WITHOUT energy dispersal!", fib_idx);
-                    crc_pass_count += 1;
-                }
-            }
-
-            // Also try with INVERTED soft bits
-            let inverted: Vec<i8> = depunctured.iter().map(|&x| x.saturating_neg()).collect();
-            let (inv_decoded, inv_metric) = fec::viterbi::viterbi_decode_state0(&inverted);
-            let mut inv_data: Vec<u8> = inv_decoded[..768].to_vec();
-            fec::energy_dispersal::energy_dispersal(&mut inv_data);
-            for fib_idx in 0..3 {
-                let fib_bits = &inv_data[fib_idx * 256..(fib_idx + 1) * 256];
-                let crc_ok = check_crc_bits(fib_bits);
-                if crc_ok {
-                    eprintln!(
-                        "  FIB {} CRC PASS with INVERTED bits! (metric={})",
-                        fib_idx, inv_metric
-                    );
-                    crc_pass_count += 1;
-                }
-            }
-        }
-
-        // Compare against welle.io's known-good 768 decoded bits (before energy dispersal)
-        let expected_str = "001100010000010000011011010011000100000000100110010110111000001100101111110110101111100100111111010101110010100101010000111111000100001010001101011011100101110111100110011111100010001001111010101011110111001000111011010010111010011110101100010111111101000000011001100011011010001111000011110000100011111101110111010101100001000000011100111000000000011001101001000111111111011000111010100010001010011110110100101000100010110001100011010000100101011001001001001110110000011100001001100000111011001001011011110101101111000001111100010111001100100000100101001110110100011110011111001101100010101001000111000110110101011100010011000100010000000010000100011000010011100101010110000110111101001101110010001010000101011010011111101100100100101101111110010011011110010001101000";
-        let expected: Vec<u8> = expected_str.chars().map(|c| c as u8 - b'0').collect();
-
-        // Count differences for best-state traceback
-        let diff_best: usize = decoded_bits_best
-            .iter()
-            .zip(expected.iter())
-            .take(768)
-            .filter(|&(a, b)| a != b)
-            .count();
-        let diff_s0: usize = decoded_bits_s0
-            .iter()
-            .zip(expected.iter())
-            .take(768)
-            .filter(|&(a, b)| a != b)
-            .count();
-        eprintln!("\n  Bit differences vs welle.io expected (768 bits):");
-        eprintln!("    best-state: {}/768 errors", diff_best);
-        eprintln!("    state-0:    {}/768 errors", diff_s0);
-
-        // Show where errors are concentrated
-        if diff_s0 > 0 {
-            let error_positions: Vec<usize> = decoded_bits_s0
-                .iter()
-                .zip(expected.iter())
-                .take(768)
-                .enumerate()
-                .filter(|&(_, (a, b))| a != b)
-                .map(|(i, _)| i)
-                .collect();
-            eprintln!(
-                "    Error positions (first 40): {:?}",
-                &error_positions[..error_positions.len().min(40)]
-            );
-        }
-
-        // Print first 20 decoded bits for manual comparison
-        eprintln!(
-            "\n  First 20 decoded bits (state-0): {:?}",
-            &decoded_bits_s0[..20]
-        );
-        eprintln!("  Expected first 20 bits:          {:?}", &expected[..20]);
-        eprintln!(
-            "  Last 10 decoded bits (should end in 6 zeros for tail): {:?}",
-            &decoded_bits_s0[764..]
-        );
-
-        assert!(
-            crc_pass_count >= 1,
-            "At least 1 of 3 FIBs should pass CRC with welle.io's known-good soft bits. Got {} passes.",
-            crc_pass_count
-        );
-
-        eprintln!("  RESULT: {} CRC passes total", crc_pass_count);
-    }
-
-    /// Also test that our Viterbi traceback from state 0 (tail-terminated) works
-    /// the same as best-state traceback on known-good data.
-    #[test]
-    fn test_viterbi_state0_traceback() {
-        // Use the same known-good data
-        let soft_bits: Vec<i8> = vec![
-            -72, 97, 78, 99, -49, -91, 46, -96, 69, -68, 18, -70, -77, -16, -41, -60, 28, -7, 1,
-            70, 68, -124, 14, 41, -50, -54, -102, -49, -51, 91, -20, 43,
-        ];
-        // Just test with first 32 values to verify function doesn't crash
-        let depunctured = fec::eep::depuncture_fic(&soft_bits);
-        let (_, _) = fec::viterbi::viterbi_decode_with_metric(&depunctured);
-        // More detailed state-0 test will come if the main test fails
+        assert_eq!(soft_bits.len(), FIC_SUBBLOCK_SIZE);
+        let combined = soft_bits.repeat(4);
+        let symbols: Vec<_> = combined.chunks(K * 2).map(<[i8]>::to_vec).collect();
+        let blocks = process_fic_blocks(&symbols);
+        assert_eq!(blocks.len(), 12);
+        // The original noisy reference has two invalid FIBs followed by a
+        // CRC-valid FIB. Invalid slots must survive transport in the same order.
+        let mask: Vec<_> = blocks.iter().map(|block| block.crc_valid).collect();
+        assert_eq!(mask, [false, false, true].repeat(4));
+        assert_eq!(blocks[0].bytes, blocks[3].bytes);
     }
 }
