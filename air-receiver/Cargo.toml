@@ -1,0 +1,13 @@
+[package]
+name = "edinburgh-air-receiver"
+version = "0.0.1"
+edition = "2021"
+description = "Receive a DAB ensemble from RTL-SDR and serve it as EDI over TCP"
+
+# The receiver lives beside, but is not yet listed in, the parent workspace.
+[workspace]
+
+[[bin]]
+name = "edinburgh-air-receiver"
+path = "src/main.rs"
+
