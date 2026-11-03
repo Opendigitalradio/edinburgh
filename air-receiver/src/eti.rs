@@ -181,19 +181,60 @@ impl EdiEncoder {
         }
         self.last_frame_count = Some(eti.frame_count);
 
+        self.encode_parts(
+            eti.frame_count,
+            self.cif_high,
+            eti.frame_phase,
+            eti.status,
+            eti.mnsc,
+            eti.fic,
+            &eti.subchannels,
+        )
+    }
+
+    /// Encode one CIF emitted by the Rust DAB demodulator directly as EDI.
+    pub fn encode_cif(
+        &mut self,
+        cif_count: u16,
+        fic: &[u8; FIC_SIZE],
+        subchannels: &[Subchannel<'_>],
+    ) -> Vec<u8> {
+        self.cif_high = ((cif_count / 250) % 20) as u8;
+        self.last_frame_count = Some((cif_count % 250) as u8);
+        self.encode_parts(
+            (cif_count % 250) as u8,
+            self.cif_high,
+            (cif_count % 8) as u8,
+            0xff,
+            [0xff; 2],
+            fic,
+            subchannels,
+        )
+    }
+
+    fn encode_parts(
+        &mut self,
+        frame_count: u8,
+        cif_high: u8,
+        frame_phase: u8,
+        status: u8,
+        mnsc: [u8; 2],
+        fic: &[u8],
+        subchannels: &[Subchannel<'_>],
+    ) -> Vec<u8> {
         let mut tags = Vec::with_capacity(6144);
         add_tag(&mut tags, *b"*ptr", b"DETI\0\0\0\0");
 
-        let mut deti = Vec::with_capacity(6 + eti.fic.len());
-        deti.push(0x40 | self.cif_high);
-        deti.push(eti.frame_count);
-        deti.push(eti.status);
-        deti.push((1 << 6) | (eti.frame_phase << 3));
-        deti.extend_from_slice(&eti.mnsc);
-        deti.extend_from_slice(eti.fic);
+        let mut deti = Vec::with_capacity(6 + fic.len());
+        deti.push(0x40 | cif_high);
+        deti.push(frame_count);
+        deti.push(status);
+        deti.push((1 << 6) | (frame_phase << 3));
+        deti.extend_from_slice(&mnsc);
+        deti.extend_from_slice(fic);
         add_tag(&mut tags, *b"deti", &deti);
 
-        for (index, subchannel) in eti.subchannels.iter().enumerate() {
+        for (index, subchannel) in subchannels.iter().enumerate() {
             let mut value = Vec::with_capacity(3 + subchannel.data.len());
             value.push((subchannel.id << 2) | (subchannel.start_address >> 8) as u8);
             value.push(subchannel.start_address as u8);

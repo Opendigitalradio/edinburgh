@@ -4,6 +4,15 @@ version = "0.0.1"
 edition = "2021"
 description = "Receive a DAB ensemble from RTL-SDR and serve it as EDI over TCP"
 
+[dependencies]
+clap = { version = "4.5.32", features = ["derive"] }
+num-complex = "0.4"
+rs-rtl = "0.5.1"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
 # The receiver lives beside, but is not yet listed in, the parent workspace.
 [workspace]
 
