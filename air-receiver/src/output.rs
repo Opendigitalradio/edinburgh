@@ -1,4 +1,5 @@
-//! EDI/TCP output with a bounded queue for each consumer.
+//! EDI output: EDI/TCP with a bounded queue for each consumer, plus a broadcast
+//! of the same frames for WebSocket consumers (see `http`).
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -8,14 +9,20 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 const CLIENT_QUEUE_CAPACITY: usize = 32;
+/// Frames kept for WebSocket subscribers (24 ms each, ~0.8 s).
+const BROADCAST_CAPACITY: usize = 32;
+
+/// One complete EDI frame, shared between all consumers.
+pub type Frame = Arc<Vec<u8>>;
 
 struct Client {
     id: u64,
     peer: SocketAddr,
-    frames: SyncSender<Arc<Vec<u8>>>,
+    frames: SyncSender<Frame>,
     stream: TcpStream,
 }
 
@@ -23,6 +30,7 @@ type Clients = Arc<Mutex<Vec<Client>>>;
 
 pub struct EdiServer {
     clients: Clients,
+    broadcast: broadcast::Sender<Frame>,
     stopped: Arc<AtomicBool>,
     listener: Option<JoinHandle<()>>,
 }
@@ -62,13 +70,21 @@ impl EdiServer {
             })?;
         Ok(Self {
             clients,
+            broadcast: broadcast::channel(BROADCAST_CAPACITY).0,
             stopped,
             listener: Some(listener),
         })
     }
 
+    /// Handle for subscribing to published frames, e.g. from WebSocket clients.
+    pub fn frames(&self) -> broadcast::Sender<Frame> {
+        self.broadcast.clone()
+    }
+
     pub fn publish(&self, frame: Vec<u8>) {
         let frame = Arc::new(frame);
+        // Fails only when nobody is subscribed.
+        let _ = self.broadcast.send(Arc::clone(&frame));
         self.clients.lock().unwrap().retain(|client| {
             match client.frames.try_send(Arc::clone(&frame)) {
                 Ok(()) => true,
@@ -135,7 +151,7 @@ fn add_client(
     Ok(())
 }
 
-fn write_frames(stream: &mut TcpStream, frames: Receiver<Arc<Vec<u8>>>) -> io::Result<()> {
+fn write_frames(stream: &mut TcpStream, frames: Receiver<Frame>) -> io::Result<()> {
     loop {
         match frames.recv_timeout(Duration::from_secs(1)) {
             Ok(frame) => stream.write_all(&frame)?,

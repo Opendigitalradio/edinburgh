@@ -158,6 +158,9 @@ pub struct Ensemble {
     change: Option<Change>,
     #[serde(skip)]
     next: Option<Box<NextConfig>>,
+    // set when FIG 0/0 signalled another EId and the ensemble was started over
+    #[serde(skip)]
+    replaced: bool,
 }
 
 impl Default for Ensemble {
@@ -195,6 +198,7 @@ impl Ensemble {
             last_cif_count: None,
             change: None,
             next: None,
+            replaced: false,
         }
     }
 
@@ -204,6 +208,20 @@ impl Ensemble {
         self.frame += 1;
         let frame = self.frame;
         self.advance_cif(tag.cif_count);
+
+        // another EId: a different ensemble (e.g. the receiver was retuned) - start over
+        let eid = tag.figs.iter().find_map(|fig| match fig {
+            Fig::F0_0(f) => Some(f.eid),
+            _ => None,
+        });
+        if let (Some(current), Some(eid)) = (self.eid, eid) {
+            if current != eid {
+                log::info!("Ensemble: EId changed 0x{current:04X} -> 0x{eid:04X}");
+                self.clear();
+                self.replaced = true;
+                updated = true;
+            }
+        }
 
         // first CIF of an announced reconfiguration: switch before reading its FIGs
         if self.change.is_some_and(|c| self.cif >= c.at) {
@@ -696,7 +714,22 @@ impl Ensemble {
         updated
     }
 
+    /// True once after the ensemble was started over because the EId changed:
+    /// everything derived from the previous ensemble must be dropped as well.
+    pub fn take_replaced(&mut self) -> bool {
+        std::mem::take(&mut self.replaced)
+    }
+
     pub fn reset(&mut self) {
+        self.clear();
+        self.replaced = false;
+        self.frame = 0;
+        self.cif = 0;
+        self.last_cif_count = None;
+    }
+
+    // drop the ensemble's content, keeping the time base
+    fn clear(&mut self) {
         self.eid = None;
         self.ecc = None;
         self.al_flag = None;
@@ -705,9 +738,7 @@ impl Ensemble {
         self.services.clear();
         self.subchannels.clear();
         self.packet_components.clear();
-        self.frame = 0;
-        self.cif = 0;
-        self.last_cif_count = None;
+        self.complete = false;
         self.change = None;
         self.next = None;
     }
@@ -835,6 +866,35 @@ mod tests {
         assert_eq!(e.services[0].sid, 0x4F32);
         assert_eq!(e.subchannels.len(), 1);
         assert_eq!(e.subchannels[0].id, 1);
+    }
+
+    #[test]
+    fn starts_over_when_eid_changes() {
+        let mut e = Ensemble::new();
+        feed(
+            &mut e,
+            fib(0, &[&fig0_0(0, None), "01040006", "024f32013f06"]),
+        );
+        feed(&mut e, fib(1, &[&fig1_1(0x4F32, "Old")]));
+        assert_eq!(e.eid, Some(0x4FFF));
+        assert_eq!(e.services.len(), 1);
+        assert!(!e.take_replaced());
+
+        // same EId again: nothing changes
+        feed(&mut e, fib(0, &[&fig0_0(2, None)]));
+        assert!(!e.take_replaced());
+        assert_eq!(e.services.len(), 1);
+
+        // another ensemble on the same stream, its MCI in the same FIB as FIG 0/0
+        feed(&mut e, fib(0, &["004ffe0000", "010c0006", "024f33013f0e"]));
+        assert_eq!(e.eid, Some(0x4FFE));
+        assert!(e.take_replaced());
+        assert!(!e.take_replaced());
+        assert!(e.label.is_none());
+        assert_eq!(e.services.len(), 1);
+        assert_eq!(e.services[0].sid, 0x4F33);
+        assert_eq!(e.subchannels.len(), 1);
+        assert_eq!(e.subchannels[0].id, 3);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use edinburgh_air_receiver::dab::constants::{band_iii_channels, SAMPLE_RATE};
 use edinburgh_air_receiver::dab::fic::probe::{EnsembleDetection, EnsembleProbe};
 use edinburgh_air_receiver::iq::IqSamples;
 use rs_rtl::{rtlsdr::TryRecv, RtlSdr};
+use serde::Serialize;
 use tracing::{debug, info};
 
 use crate::args::Args;
@@ -18,9 +19,12 @@ const SETTLE_BYTES: usize = SAMPLE_RATE as usize * 2 / 10; // 100 ms after retun
 const EXTENSION: Duration = Duration::from_secs(1);
 const TABLE_HEADER: &str = "BLOCK  FREQUENCY    EID     FIC CRC  ENSEMBLE";
 
-struct ScanResult {
+#[derive(Clone, Serialize)]
+pub struct ScanResult {
     channel: &'static str,
+    #[serde(rename = "frequency_hz")]
     frequency: u32,
+    #[serde(flatten)]
     detection: EnsembleDetection,
 }
 
@@ -30,9 +34,33 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut output = stdout.lock();
     writeln!(output, "{TABLE_HEADER}")?;
     output.flush()?;
+    let results = sweep(&mut sdr, args, |_, _, result| {
+        if let Some(result) = result {
+            write_result(
+                &mut output,
+                result.channel,
+                result.frequency,
+                &result.detection,
+            )?;
+            output.flush()?;
+        }
+        Ok(())
+    })?;
+    drop(sdr);
+    write_summary(&mut output, &results)?;
+    output.flush()?;
+    Ok(())
+}
+
+pub fn sweep(
+    device: &mut RtlSdr,
+    args: &Args,
+    mut progress: impl FnMut(&str, usize, Option<&ScanResult>) -> io::Result<()>,
+) -> Result<Vec<ScanResult>, Box<dyn std::error::Error>> {
     let channels = band_iii_channels();
     let mut results = Vec::new();
     for (index, &(channel, frequency)) in channels.iter().enumerate() {
+        progress(channel, index, None)?;
         info!(
             channel,
             frequency,
@@ -42,25 +70,22 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         );
         // The previous block's stream is dropped/joined before this function
         // returns, so retuning never races the old USB worker or its IQ queue.
-        if let Some(detection) = scan_block(&mut sdr, args, channel, frequency)? {
-            write_result(&mut output, channel, frequency, &detection)?;
-            output.flush()?;
-            results.push(ScanResult {
-                channel,
-                frequency,
-                detection,
-            });
+        let result = scan_block(device, args, channel, frequency)?.map(|detection| ScanResult {
+            channel,
+            frequency,
+            detection,
+        });
+        progress(channel, index + 1, result.as_ref())?;
+        if let Some(result) = result {
+            results.push(result);
         }
     }
-    drop(sdr);
     info!(
         ensembles = results.len(),
         blocks = channels.len(),
         "Ensemble scan complete"
     );
-    write_summary(&mut output, &results)?;
-    output.flush()?;
-    Ok(())
+    Ok(results)
 }
 
 fn scan_block(

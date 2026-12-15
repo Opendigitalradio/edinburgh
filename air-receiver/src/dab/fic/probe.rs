@@ -9,7 +9,7 @@ use crate::dab::receiver::DemodStats;
 use super::fib::{ensemble_announcement, EnsembleInfo, CIF_COUNT_MODULO};
 use super::handler::{process_fic_blocks, DecodedFib};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct EnsembleDetection {
     pub ensemble_id: u16,
     pub label: Option<String>,

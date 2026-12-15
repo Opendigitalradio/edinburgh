@@ -1,5 +1,7 @@
 mod args;
+mod control;
 mod gain;
+mod http;
 mod input;
 mod output;
 mod scan;
@@ -50,5 +52,14 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         return scan::run(args);
     }
     let server = EdiServer::bind(args.listen)?;
-    input::run(args, &server)
+    let (control, commands) = control::Control::new(&args.channel);
+    let _http = args
+        .http_listen
+        .map(|address| http::HttpServer::bind(address, control.clone(), server.frames()))
+        .transpose()?;
+    let result = input::run(args, &server, &control, &commands);
+    if let Err(error) = &result {
+        control.failed(error.to_string());
+    }
+    result
 }

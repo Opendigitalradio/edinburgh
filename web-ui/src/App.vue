@@ -329,12 +329,11 @@ class EDInburgh {
     return `${isHttps ? 'wss://' : 'ws://'}${document.location.host}${path}/${host}/${port}/`
   }
 
-  async connect(conn: { host: string; port: number }): Promise<void> {
-    // const uri = `ws://localhost:9000/ws/${conn.host}/${conn.port}/`
+  // host/port go through the frame-forwarder, url connects directly (e.g. air-receiver /edi)
+  async connect(conn: { host: string; port: number } | { url: string }): Promise<void> {
+    const uri = 'url' in conn ? conn.url : this.getWsUri(conn.host, conn.port)
 
-    const uri = this.getWsUri(conn.host, conn.port)
-
-    console.log('EDInburgh:connect', conn.host, conn.port, uri)
+    console.log('EDInburgh:connect', uri)
 
     const ws = new WebSocket(uri)
 
@@ -744,11 +743,13 @@ const reset = async () => {
 
 const { ediHost, ediPort } = storeToRefs(useEDIStore())
 
-const selectEnsemble = async (conn: { host: string; port: number }) => {
+const selectEnsemble = async (conn: { host: string; port: number } | { url: string }) => {
   await edinburgh.reset()
   await resetStore()
-  ediHost.value = conn.host
-  ediPort.value = conn.port
+  if ('host' in conn) {
+    ediHost.value = conn.host
+    ediPort.value = conn.port
+  }
   await connect(conn)
 }
 

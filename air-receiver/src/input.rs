@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read};
+use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,16 +10,22 @@ use edinburgh_air_receiver::dab::constants::{channel_frequency, SAMPLE_RATE};
 use edinburgh_air_receiver::dab::receiver::{DabCif, DabReceiver};
 use edinburgh_air_receiver::eti::{self, EdiEncoder, Subchannel, ETI_FRAME_SIZE};
 use edinburgh_air_receiver::iq::IqSamples;
-use rs_rtl::rtlsdr::TryRecv;
+use rs_rtl::{rtlsdr::TryRecv, RtlSdr};
 use tracing::{debug, info, warn};
 
 use crate::args::Args;
+use crate::control::{Command, Control};
 use crate::output::EdiServer;
-use crate::sdr;
+use crate::{scan, sdr};
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
-pub fn run(args: &Args, server: &EdiServer) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    args: &Args,
+    server: &EdiServer,
+    control: &Control,
+    commands: &Receiver<Command>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = &args.eti_file {
         info!(path = %path.display(), "Replaying ETI input");
         receive_eti(File::open(path)?, server)?;
@@ -26,7 +33,7 @@ pub fn run(args: &Args, server: &EdiServer) -> Result<(), Box<dyn std::error::Er
         info!(path = %path.display(), "Demodulating recorded IQ input");
         receive_iq(File::open(path)?, server)?;
     } else {
-        receive_rtl_sdr(args, server)?;
+        receive_rtl_sdr(args, server, control, commands)?;
     }
     Ok(())
 }
@@ -155,18 +162,76 @@ fn receive_iq(mut source: impl Read, server: &EdiServer) -> io::Result<()> {
     Ok(())
 }
 
-fn receive_rtl_sdr(args: &Args, server: &EdiServer) -> Result<(), Box<dyn std::error::Error>> {
-    let frequency = channel_frequency(&args.channel).expect("validated DAB channel");
+fn receive_rtl_sdr(
+    args: &Args,
+    server: &EdiServer,
+    control: &Control,
+    commands: &Receiver<Command>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut sdr = sdr::open()?;
+    let mut channel = args.channel.clone();
+    let mut encoder = EdiEncoder::new();
+    loop {
+        // Returning from receive_channel drops and joins the old USB stream
+        // before any retune. Keep only the EDI sequence across stream changes.
+        match receive_channel(
+            &mut sdr,
+            args,
+            server,
+            control,
+            commands,
+            &channel,
+            &mut encoder,
+        )? {
+            Some(Command::Channel(next)) => channel = next,
+            Some(Command::Scan) => {
+                let result = scan::sweep(&mut sdr, args, |block, completed, detection| {
+                    control.scan_progress(block, completed, detection.cloned());
+                    Ok(())
+                });
+                let error = result.err().map(|error| error.to_string());
+                if let Some(error) = &error {
+                    warn!(%error, "Scan failed; restoring reception");
+                }
+                control.scan_finished(error);
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+fn receive_channel(
+    sdr: &mut RtlSdr,
+    args: &Args,
+    server: &EdiServer,
+    control_state: &Control,
+    commands: &Receiver<Command>,
+    channel: &str,
+    encoder: &mut EdiEncoder,
+) -> Result<Option<Command>, Box<dyn std::error::Error>> {
+    let frequency = channel_frequency(channel).expect("validated DAB channel");
     sdr.set_center_freq(frequency)?;
-    let mut automatic_gain = sdr::configure_gain(&mut sdr, args)?;
-    info!(channel = %args.channel, frequency, sample_rate = sdr.sample_rate(), "RTL-SDR tuned");
+    let mut automatic_gain = sdr::configure_gain(sdr, args)?;
+    info!(
+        channel,
+        frequency,
+        sample_rate = sdr.sample_rate(),
+        "RTL-SDR tuned"
+    );
     let source = sdr.start_streaming()?;
     let control = source.control_handle();
-    let mut decoder = IqDecoder::default();
+    let mut decoder = IqDecoder {
+        encoder: std::mem::take(encoder),
+        ..Default::default()
+    };
     let mut progress = Progress::new(true);
     let mut last_input = Instant::now();
+    control_state.receiving(channel);
     loop {
+        if let Ok(command) = commands.try_recv() {
+            *encoder = std::mem::take(&mut decoder.encoder);
+            return Ok(Some(command));
+        }
         match source.try_recv()? {
             TryRecv::Item(bytes) => {
                 decoder.feed(&bytes, server);
@@ -198,7 +263,7 @@ fn receive_rtl_sdr(args: &Args, server: &EdiServer) -> Result<(), Box<dyn std::e
         dropped_chunks = source.dropped_chunks(),
         "RTL-SDR stream ended"
     );
-    Ok(())
+    Ok(None)
 }
 
 struct Progress {

@@ -158,6 +158,11 @@ impl DabSource {
                     match tag {
                         Tag::Deti(tag) => {
                             if self.ensemble.feed(tag).await {
+                                if self.ensemble.take_replaced() {
+                                    // decoders (PAD, MOT, SPI, audio format) of the old ensemble
+                                    log::info!("DabSource: ensemble replaced");
+                                    self.subchannels.clear();
+                                }
                                 self.remove_stale_subchannels();
                                 if let Some(ref mut callback) = self.on_ensemble_update {
                                     callback(&self.ensemble);

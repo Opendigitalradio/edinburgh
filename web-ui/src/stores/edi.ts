@@ -153,6 +153,14 @@ export const useEDIStore = defineStore('edi', () => {
 
   const updateEnsemble = async (val: Types.Ensemble) => {
     console.debug('STORE: updateEnsemble', val)
+
+    // another ensemble on the same stream (e.g. a retuned receiver): start over
+    const previousEid = ensemble.value.eid
+    if (previousEid && val.eid && previousEid !== val.eid) {
+      console.info('STORE: EId changed', previousEid.toString(16), '->', val.eid.toString(16))
+      await reset()
+    }
+
     ensemble.value = val
 
     // drop data of sub-channels that left the ensemble

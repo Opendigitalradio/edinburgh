@@ -8,6 +8,7 @@ use edinburgh_air_receiver::dab::constants::channel_frequency;
 /// Receive DAB from RTL-SDR and serve EDI over TCP, or scan for ensembles.
 #[derive(Debug, Parser)]
 #[command(version, about, long_about = None)]
+#[command(group(clap::ArgGroup::new("scan_mode").args(["scan", "http_listen"])))]
 pub struct Args {
     /// Verbose logging
     #[arg(long, short = 'v')]
@@ -18,7 +19,7 @@ pub struct Args {
     pub scan: bool,
 
     /// Base scan timeout per block in seconds; activity may extend it up to twice this
-    #[arg(long, value_name = "SECONDS", default_value = "2", value_parser = parse_scan_dwell, requires = "scan")]
+    #[arg(long, value_name = "SECONDS", default_value = "2", value_parser = parse_scan_dwell, requires = "scan_mode")]
     pub scan_dwell: Duration,
 
     /// DAB Band III channel to receive
@@ -41,6 +42,10 @@ pub struct Args {
     /// EDI/TCP listen address
     #[arg(long, default_value = "127.0.0.1:9201", value_name = "ADDR")]
     pub listen: SocketAddr,
+
+    /// Optional HTTP control API listen address (live RTL-SDR only)
+    #[arg(long, value_name = "ADDR", conflicts_with_all = ["scan", "eti_file", "iq_file"])]
+    pub http_listen: Option<SocketAddr>,
 
     /// Replay ETI(NI) input instead of receiving from an SDR
     #[arg(long, value_name = "PATH", conflicts_with = "iq_file")]
@@ -144,6 +149,38 @@ mod tests {
             "input.eti",
             "--iq-file",
             "input.cu8"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn http_control_requires_live_reception_and_accepts_scan_settings() {
+        let args = Args::try_parse_from([
+            "air-receiver",
+            "--http-listen",
+            "127.0.0.1:9202",
+            "--scan-dwell",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(args.http_listen.unwrap().port(), 9202);
+        assert_eq!(args.scan_dwell, Duration::from_secs(3));
+        assert!(Args::try_parse_from(["air-receiver", "--http-listen", "invalid",]).is_err());
+        for source in ["--eti-file", "--iq-file"] {
+            assert!(Args::try_parse_from([
+                "air-receiver",
+                "--http-listen",
+                "127.0.0.1:9202",
+                source,
+                "capture",
+            ])
+            .is_err());
+        }
+        assert!(Args::try_parse_from([
+            "air-receiver",
+            "--http-listen",
+            "127.0.0.1:9202",
+            "--scan",
         ])
         .is_err());
     }

@@ -69,6 +69,70 @@ The scan does not open an EDI listener. `--scan` cannot be combined with an
 explicit `--channel`, `--listen`, `--iq-file`, or `--eti-file`. Each result is
 flushed immediately, so results already printed remain available if interrupted.
 
+## HTTP control
+
+Enable the optional control API on a separate port from raw EDI/TCP:
+
+```sh
+cargo run --release -- --channel 12C --gain-db 20.7 --http-listen 127.0.0.1:9202
+```
+
+```sh
+curl http://127.0.0.1:9202/status
+curl -X PUT http://127.0.0.1:9202/channel \
+  -H 'Content-Type: application/json' -d '{"channel":"9D"}'
+curl -X POST http://127.0.0.1:9202/scan
+curl http://127.0.0.1:9202/status
+```
+
+Channel switches and scans return `202 Accepted` once queued. Poll `/status`
+for `starting`, `receiving`, `switching`, `scanning`, or `error`, together with
+the current channel or tuning target, its `frequency_hz`, `selected_channel`
+(the reception channel to restore after scanning), and `last_error`. During a
+scan, `state` is `scanning` and `channel`/`frequency_hz` follow the scan block.
+`receiving` means the live stream has started; it does not guarantee RF lock
+or playable audio. Channels are case-insensitive. Unknown channels return
+`400`; requests while starting, switching, or scanning return `409 Conflict`.
+An unavailable receiver returns `503`.
+
+The same `GET /status` response includes a `scan` object with the latest scan's
+`state` (`not_started`, `running`, `complete`, or `failed`), `current_channel`, `completed_blocks`, `total_blocks`,
+`ensembles`, and `error`. Each ensemble contains `channel`, `frequency_hz`,
+numeric `ensemble_id`, nullable `label`, and `fic_crc_percent`. Starting a new
+scan clears the previous results; discoveries appear progressively. Scans use
+the CLI gain settings and `--scan-dwell`, and restore the selected channel
+after completion or failure. Partial results remain available if a scan fails.
+Receiver state and scan progress are captured together under one lock. After
+reception resumes, top-level `state` is `receiving` while `scan.state` remains
+`complete` (or `failed`) to describe the last scan. Results live in
+`scan.ensembles`; there is no separate `/ensembles` endpoint.
+
+The EDI listener and client connections stay open through both operations.
+Output pauses during retuning/acquisition and scanning, then resumes with the
+new or restored ensemble. AF sequence numbers continue; broadcast CIF counters
+and ensemble contents may change. There is no special ensemble-change signalling
+or consumer reset in this PoC. Slow clients can still be disconnected under the
+normal output queue policy.
+
+HTTP control is available only with live RTL-SDR input, not file replay or the
+one-shot `--scan` mode. It is disabled unless `--http-listen` is supplied and
+has no authentication. CORS is permissive so a web UI on another origin can
+use it.
+
+### EDI over WebSocket
+
+`GET /edi` on the same port upgrades to a WebSocket that carries the EDI/TCP
+output, one complete EDI frame per binary message, so a browser can connect
+without the frame-forwarder:
+
+```sh
+websocat -b ws://127.0.0.1:9202/edi | xxd | head
+```
+
+Like EDI/TCP, the stream follows the tuner: it pauses during retuning and
+scanning and resumes with the new ensemble. A client that falls behind skips
+frames instead of being disconnected.
+
 ## Automatic gain
 
 ```sh
