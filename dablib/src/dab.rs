@@ -4,6 +4,7 @@ mod ensemble;
 mod ews;
 mod fic;
 pub mod fic_stats;
+mod following;
 mod frame;
 pub mod mot;
 pub mod msc;
@@ -22,6 +23,9 @@ pub use ensemble::{
 };
 pub use ews::{Ews, EwsAlert, EwsPhase, EwsStage, GeoBounds, LocationCode};
 use fic_stats::FicMonitor;
+pub use following::{
+    Bearer, Following, Frequency, FrequencyInfo, LinkageSet, LinkedService, ServiceEnsembles,
+};
 pub use frame::EdiTimestamp;
 use frame::{DetiTag, Frame, Tag};
 use log;

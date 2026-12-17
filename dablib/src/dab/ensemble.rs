@@ -4,6 +4,7 @@ use std::fmt;
 use super::bus::{emit_event, DabEvent};
 use super::ews::Ews;
 use super::fic::{AnnouncementSwitching, Fig, Fig0_0};
+use super::following::Following;
 use super::frame::DetiTag;
 use super::msc::AudioFormat;
 use super::tables;
@@ -187,6 +188,7 @@ pub struct Ensemble {
     pub announcements: Vec<Announcement>,
     /// None: does not take part in the emergency warning system
     pub ews: Option<Ews>,
+    pub following: Following,
     pub complete: bool,
     // FIG 0/3 by SCId - needed to place packet mode components announced in FIG 0/2
     #[serde(skip)]
@@ -238,6 +240,7 @@ impl Ensemble {
             subchannels: Vec::new(),
             announcements: Vec::new(),
             ews: None,
+            following: Following::default(),
             complete: false,
             packet_components: Vec::new(),
             frame: 0,
@@ -523,6 +526,9 @@ impl Ensemble {
                     .get_or_insert_with(|| Ews::new(frame))
                     .apply(fig, frame);
             }
+            Fig::F0_6(fig) => updated |= self.following.apply_links(fig, frame),
+            Fig::F0_21(fig) => updated |= self.following.apply_frequencies(fig, frame),
+            Fig::F0_24(fig) => updated |= self.following.apply_ensembles(fig, frame),
             Fig::F1_0(fig) => {
                 updated |= self.label.replace(fig.label.clone()) != Some(fig.label.clone());
                 updated |= self.short_label.replace(fig.short_label.clone())
@@ -768,6 +774,7 @@ impl Ensemble {
             log::warn!("Ensemble: {removed_announcements} announcements without signalled end");
         }
 
+        let following_changed = self.following.remove_expired(frame);
         let mut ews_changed = false;
         if self.ews.as_ref().is_some_and(|e| e.is_expired(frame)) {
             self.ews = None;
@@ -800,7 +807,9 @@ impl Ensemble {
             );
         }
 
-        ews_changed || removed_subchannels + removed_components + removed_announcements > 0
+        ews_changed
+            || following_changed
+            || removed_subchannels + removed_components + removed_announcements > 0
     }
 
     fn components(&self) -> impl Iterator<Item = &ServiceComponent> {
@@ -933,6 +942,7 @@ impl Ensemble {
         self.subchannels.clear();
         self.announcements.clear();
         self.ews = None;
+        self.following = Following::default();
         self.packet_components.clear();
         self.complete = false;
         self.change = None;

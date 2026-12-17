@@ -7,6 +7,7 @@ export interface Ensemble {
   subchannels: Subchannel[]
   announcements?: Announcement[]
   ews?: Ews
+  following?: Following
 }
 
 export interface Subchannel {
@@ -47,6 +48,39 @@ export interface Announcement {
   flags: number
   types: string[]
   subchannel_id: number
+}
+
+// service following: where else services can be received (FIG 0/6, 0/21, 0/24)
+export interface Following {
+  links: LinkageSet[]
+  ensembles: ServiceEnsembles[]
+  frequencies: FrequencyInfo[]
+}
+
+export type Bearer = 'dab' | 'fm_rds' | 'drm' | 'amss' | 'drm_or_amss'
+
+export interface LinkageSet {
+  lsn: number
+  data: boolean
+  hard: boolean
+  international: boolean
+  active: boolean
+  dead: boolean
+  services: { bearer: Bearer; id: number; ecc?: number; low_preference: boolean }[]
+}
+
+export interface ServiceEnsembles {
+  sid: number
+  data: boolean
+  other: boolean
+  eids: number[]
+}
+
+export interface FrequencyInfo {
+  bearer: Bearer
+  id: number
+  other: boolean
+  frequencies: { khz: number; adjacent?: boolean; continuity: boolean }[]
 }
 
 // emergency warning system (FIG 0/15), not set if the ensemble does not take part

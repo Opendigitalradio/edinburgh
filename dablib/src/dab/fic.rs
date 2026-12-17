@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use super::ews::{EwsPhase, EwsStage, LocationCode};
 use super::fic_stats::CarriedFig;
+use super::following::{Bearer, Frequency, LinkedService};
 use super::tables;
 
 #[derive(Debug, Serialize)]
@@ -816,6 +817,272 @@ impl Fig0_19 {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Fig0_6 {
+    base: Fig0,
+    pub links: Vec<ServiceLink>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct ServiceLink {
+    pub lsn: u16,
+    pub active: bool,
+    pub hard: bool,
+    pub international: bool,
+    /// None: short form
+    pub services: Option<Vec<LinkedService>>,
+    /// hard link to no service at all, overrides the implicit one to FM
+    pub dead: bool,
+}
+
+impl Fig0_6 {
+    // FIG 0/6 - Service linking (SI)
+    pub fn from_bytes(base: Fig0, mut data: &[u8]) -> Result<Self, FigError> {
+        let invalid = FigError::InvalidSize { l: data.len() };
+        let mut links = Vec::new();
+
+        while let [b0, b1, rest @ ..] = data {
+            let international = b0 & 0x10 != 0;
+            let mut link = ServiceLink {
+                lsn: u16::from_be_bytes([b0 & 0x0F, *b1]),
+                active: b0 & 0x40 != 0,
+                hard: b0 & 0x20 != 0,
+                international,
+                services: None,
+                dead: false,
+            };
+            data = rest;
+
+            if b0 & 0x80 != 0 {
+                let [header, rest @ ..] = rest else {
+                    return Err(invalid);
+                };
+                let qualifier = header >> 5 & 0b11;
+                let count = usize::from(header & 0x0F);
+                let id_len = match (base.pd, international) {
+                    (true, _) => 4,
+                    (false, true) => 3,
+                    (false, false) => 2,
+                };
+                let Some((ids, rest)) = rest.split_at_checked(count * id_len) else {
+                    return Err(invalid);
+                };
+                data = rest;
+
+                let services = ids.chunks_exact(id_len).enumerate().map(|(i, id)| {
+                    // the key service is always the first one of the start
+                    let bearer = match qualifier {
+                        _ if i == 0 && !base.cn => Bearer::Dab,
+                        0b00 => Bearer::Dab,
+                        0b01 => Bearer::FmRds,
+                        _ => Bearer::DrmOrAmss,
+                    };
+                    // ECC first, or a part of the id
+                    let (ecc, id) = match id {
+                        [ecc, hi, lo] if bearer != Bearer::DrmOrAmss => {
+                            (Some(*ecc), &[*hi, *lo][..])
+                        }
+                        id => (None, id),
+                    };
+                    LinkedService {
+                        bearer,
+                        id: id.iter().fold(0, |acc, b| acc << 8 | u32::from(*b)),
+                        ecc,
+                        low_preference: header & 0x10 != 0,
+                    }
+                });
+                // a qualifier that is reserved
+                let services: Vec<_> = match qualifier {
+                    0b10 => services.take(usize::from(!base.cn)).collect(),
+                    _ => services.collect(),
+                };
+                link.dead = link.hard && !base.cn && qualifier == 0b01 && services.len() == 1;
+                link.services = Some(services);
+            }
+
+            links.push(link);
+        }
+
+        Ok(Self { base, links })
+    }
+
+    /// C/N flag: start of an entry or announcement of its change, otherwise its continuation or
+    /// activation state
+    pub fn is_start(&self) -> bool {
+        !self.base.cn
+    }
+
+    pub fn is_data(&self) -> bool {
+        self.base.pd
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Fig0_21 {
+    base: Fig0,
+    pub entries: Vec<FrequencyEntry>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct FrequencyEntry {
+    pub bearer: Bearer,
+    pub id: u32,
+    pub rfa: u16,
+    /// None: the entry is going to change
+    pub frequencies: Option<Vec<Frequency>>,
+}
+
+impl Fig0_21 {
+    // FIG 0/21 - Frequency information (SI)
+    pub fn from_bytes(base: Fig0, mut data: &[u8]) -> Result<Self, FigError> {
+        let invalid = FigError::InvalidSize { l: data.len() };
+        let mut entries = Vec::new();
+
+        while let [b0, b1, rest @ ..] = data {
+            let header = u16::from_be_bytes([*b0, *b1]);
+            let Some((mut list, rest)) = rest.split_at_checked(usize::from(header & 0x1F)) else {
+                return Err(invalid);
+            };
+            data = rest;
+
+            while let [hi, lo, b, rest @ ..] = list {
+                let Some((freqs, rest)) = rest.split_at_checked(usize::from(b & 0b111)) else {
+                    return Err(invalid);
+                };
+                list = rest;
+
+                let mut id = u32::from(u16::from_be_bytes([*hi, *lo]));
+                let continuity = b & 0x08 != 0;
+                let (bearer, frequencies) = match b >> 4 {
+                    0b0000 => (Bearer::Dab, dab_frequencies(freqs, continuity)),
+                    0b1000 => (Bearer::FmRds, fm_frequencies(freqs, continuity)),
+                    range @ (0b0110 | 0b1110) => {
+                        let (msb, freqs) = freqs.split_first().unwrap_or((&0, &[]));
+                        id |= u32::from(*msb) << 16;
+                        match range {
+                            0b0110 => (Bearer::Drm, am_frequencies(freqs, continuity, 10)),
+                            _ => (Bearer::Amss, am_frequencies(freqs, continuity, 1)),
+                        }
+                    }
+                    // reserved
+                    _ => continue,
+                };
+
+                entries.push(FrequencyEntry {
+                    bearer,
+                    id,
+                    rfa: header >> 5,
+                    frequencies: (b & 0b111 != 0).then_some(frequencies),
+                });
+            }
+        }
+
+        Ok(Self { base, entries })
+    }
+
+    /// C/N flag, as for FIG 0/6
+    pub fn is_start(&self) -> bool {
+        !self.base.cn
+    }
+
+    pub fn is_other(&self) -> bool {
+        self.base.oe
+    }
+}
+
+fn dab_frequencies(data: &[u8], continuity: bool) -> Vec<Frequency> {
+    data.as_chunks()
+        .0
+        .iter()
+        .map(|&[b0, b1, b2]| (b0 >> 3, u32::from_be_bytes([0, b0 & 0b111, b1, b2])))
+        // other values of the control field are reserved
+        .filter(|(control, freq)| *control <= 0b11 && *freq != 0)
+        .map(|(control, freq)| Frequency {
+            khz: freq * 16,
+            adjacent: Some(control & 1 == 0),
+            continuity,
+        })
+        .collect()
+}
+
+fn fm_frequencies(data: &[u8], continuity: bool) -> Vec<Frequency> {
+    data.iter()
+        .filter(|freq| (1..=204).contains(*freq))
+        .map(|freq| Frequency {
+            khz: 87_500 + u32::from(*freq) * 100,
+            adjacent: None,
+            continuity,
+        })
+        .collect()
+}
+
+// `multiplier`: applies if the first bit is set
+fn am_frequencies(data: &[u8], continuity: bool, multiplier: u32) -> Vec<Frequency> {
+    data.as_chunks()
+        .0
+        .iter()
+        .map(|b| u16::from_be_bytes(*b))
+        .filter(|freq| freq & 0x7FFF != 0)
+        .map(|freq| Frequency {
+            khz: u32::from(freq & 0x7FFF) * if freq & 0x8000 != 0 { multiplier } else { 1 },
+            adjacent: None,
+            continuity,
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
+pub struct Fig0_24 {
+    base: Fig0,
+    pub services: Vec<OtherEnsembles>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct OtherEnsembles {
+    pub sid: u32,
+    /// none: the entry is going to change
+    pub eids: Vec<u16>,
+}
+
+impl Fig0_24 {
+    // FIG 0/24 - Other ensembles with a service (SI)
+    pub fn from_bytes(base: Fig0, mut data: &[u8]) -> Result<Self, FigError> {
+        let invalid = FigError::InvalidSize { l: data.len() };
+        let sid_len = if base.pd { 4 } else { 2 };
+        let mut services = Vec::new();
+
+        while data.len() > sid_len {
+            let sid = read_sid(data, sid_len);
+            let count = usize::from(data[sid_len] & 0x0F);
+            let Some((eids, rest)) = data[sid_len + 1..].split_at_checked(count * 2) else {
+                return Err(invalid);
+            };
+            data = rest;
+
+            let eids = eids.as_chunks().0;
+            services.push(OtherEnsembles {
+                sid,
+                eids: eids.iter().map(|b| u16::from_be_bytes(*b)).collect(),
+            });
+        }
+
+        Ok(Self { base, services })
+    }
+
+    /// C/N flag, as for FIG 0/6
+    pub fn is_start(&self) -> bool {
+        !self.base.cn
+    }
+
+    pub fn is_data(&self) -> bool {
+        self.base.pd
+    }
+
+    pub fn is_other(&self) -> bool {
+        self.base.oe
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct Fig0_15 {
     base: Fig0,
     pub signal: EwsSignal,
@@ -1039,7 +1306,10 @@ pub enum Fig {
     F0_9(Fig0_9),
     F0_10(Fig0_10),
     F0_13(Fig0_13),
+    F0_6(Fig0_6),
     F0_15(Fig0_15),
+    F0_21(Fig0_21),
+    F0_24(Fig0_24),
     F0_17(Fig0_17),
     F0_18(Fig0_18),
     F0_19(Fig0_19),
@@ -1189,6 +1459,7 @@ impl FicDecoder {
             2 => Ok(Fig::F0_2(Fig0_2::from_bytes(base, &data[1..])?)),
             3 => Ok(Fig::F0_3(Fig0_3::from_bytes(base, &data[1..])?)),
             5 => Ok(Fig::F0_5(Fig0_5::from_bytes(base, &data[1..])?)),
+            6 => Ok(Fig::F0_6(Fig0_6::from_bytes(base, &data[1..])?)),
             8 => Ok(Fig::F0_8(Fig0_8::from_bytes(base, &data[1..])?)),
             9 => Ok(Fig::F0_9(Fig0_9::from_bytes(base, &data[1..])?)),
             10 => Ok(Fig::F0_10(Fig0_10::from_bytes(base, &data[1..])?)),
@@ -1197,6 +1468,8 @@ impl FicDecoder {
             17 => Ok(Fig::F0_17(Fig0_17::from_bytes(base, &data[1..])?)),
             18 => Ok(Fig::F0_18(Fig0_18::from_bytes(base, &data[1..])?)),
             19 => Ok(Fig::F0_19(Fig0_19::from_bytes(base, &data[1..])?)),
+            21 => Ok(Fig::F0_21(Fig0_21::from_bytes(base, &data[1..])?)),
+            24 => Ok(Fig::F0_24(Fig0_24::from_bytes(base, &data[1..])?)),
             _ => Err(FigError::Unsupported { kind: ext }),
         }
     }
