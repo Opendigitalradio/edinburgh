@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use super::ensemble::Ensemble;
+use super::fic_stats::FicStats;
 use super::mot::{MotHeader, MotImage, MotProgress};
 use super::msc::{AacpResult, PadStats};
 use super::pad::dl::DlObject;
@@ -30,6 +31,7 @@ pub enum DabEvent {
     SpiRawObjectReceived(SpiRawObject),
     //
     DabStatsUpdated(DabStats),
+    FicStatsUpdated(FicStats),
 }
 
 impl From<SpiEvent> for DabEvent {

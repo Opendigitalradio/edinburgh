@@ -2,6 +2,7 @@ pub mod bus;
 pub mod datagroup;
 mod ensemble;
 mod fic;
+pub mod fic_stats;
 mod frame;
 pub mod mot;
 pub mod msc;
@@ -18,6 +19,7 @@ pub use ensemble::{
     Announcement, AnnouncementSupport, Ensemble, PacketInfo, ProgrammeType, ServiceComponent,
     Subchannel, Transport,
 };
+use fic_stats::FicMonitor;
 pub use frame::EdiTimestamp;
 use frame::{DetiTag, Frame, Tag};
 use log;
@@ -150,6 +152,7 @@ pub struct DabSource {
     on_aac_segment: Option<AacpSegmentCallback>,
     stats: DabStats,
     last_cif_count: Option<u16>,
+    fic_monitor: FicMonitor,
 }
 
 /// number of frames missing between two frame counts (DLFC)
@@ -173,6 +176,7 @@ impl DabSource {
             on_aac_segment,
             stats,
             last_cif_count: None,
+            fic_monitor: FicMonitor::default(),
         }
     }
 
@@ -208,11 +212,16 @@ impl DabSource {
                                     // decoders (PAD, MOT, SPI, audio format) of the old ensemble
                                     log::info!("DabSource: ensemble replaced");
                                     self.subchannels.clear();
+                                    self.fic_monitor.clear();
                                 }
                                 self.remove_stale_subchannels();
                                 if let Some(ref mut callback) = self.on_ensemble_update {
                                     callback(&self.ensemble);
                                 }
+                            }
+
+                            if let Some(stats) = self.fic_monitor.feed(tag, missing) {
+                                emit_event(DabEvent::FicStatsUpdated(stats));
                             }
                         }
 
@@ -367,6 +376,7 @@ impl DabSource {
         self.ensemble.reset();
         self.subchannels.clear();
         self.last_cif_count = None;
+        self.fic_monitor.clear();
     }
 }
 

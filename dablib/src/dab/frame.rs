@@ -4,6 +4,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use super::fic::{Fic, FicDecoder, Fig};
+use super::fic_stats::CarriedFig;
 
 #[derive(Debug, Error)]
 pub enum FrameDecodeError {
@@ -187,6 +188,8 @@ pub struct DetiTag {
     pub cif_count: u16,
     pub timestamp: Option<EdiTimestamp>,
     pub figs: Vec<Fig>,
+    /// all FIGs in the FIC, also those that are not decoded
+    pub carried: Vec<CarriedFig>,
     /// number of FIBs in the FIC, and how many of them were discarded (CRC mismatch)
     pub fibs: usize,
     pub fib_errors: usize,
@@ -259,6 +262,7 @@ impl DetiTag {
             cif_count,
             timestamp,
             figs: fic.figs,
+            carried: fic.carried,
             fibs: fic.fibs,
             fib_errors: fic.fib_errors,
             rfudf,

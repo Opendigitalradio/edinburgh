@@ -3,6 +3,7 @@ use crate::utils;
 use serde::Serialize;
 use thiserror::Error;
 
+use super::fic_stats::CarriedFig;
 use super::tables;
 
 #[derive(Debug, Serialize)]
@@ -394,7 +395,8 @@ pub struct ServiceLanguage {
 impl Fig0_5 {
     // FIG 0/5 - Service component language (SI)
     pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
-        if data.len() < 3 {
+        // a single entry in short form
+        if data.len() < 2 {
             return Err(FigError::InvalidSize { l: data.len() });
         }
 
@@ -988,6 +990,8 @@ pub enum FicError {
 #[derive(Debug, Default)]
 pub struct Fic {
     pub figs: Vec<Fig>,
+    /// all FIGs, also those that are not decoded
+    pub carried: Vec<CarriedFig>,
     /// number of FIBs, including those with errors
     pub fibs: usize,
     /// FIBs discarded because of a CRC mismatch
@@ -1011,7 +1015,10 @@ impl FicDecoder {
         for chunk in data.chunks(32) {
             fic.fibs += 1;
             match Self::decode_fib(chunk) {
-                Ok(figs) => fic.figs.extend(figs),
+                Ok(fib) => {
+                    fic.figs.extend(fib.figs);
+                    fic.carried.extend(fib.carried);
+                }
                 Err(FicError::FibCrcMismatch) => {
                     log::warn!("FicDecoder: Discarding FIB due to CRC mismatch");
                     fic.fib_errors += 1;
@@ -1023,7 +1030,8 @@ impl FicDecoder {
         Ok(fic)
     }
 
-    fn decode_fib(data: &[u8]) -> Result<Vec<Fig>, FicError> {
+    // the number of FIBs is left to the caller
+    fn decode_fib(data: &[u8]) -> Result<Fic, FicError> {
         let crc_stored = u16::from_be_bytes([data[30], data[31]]);
         let crc_calculated = utils::calc_crc16_ccitt(&data[..30]);
 
@@ -1031,7 +1039,7 @@ impl FicDecoder {
             return Err(FicError::FibCrcMismatch);
         }
 
-        let mut figs: Vec<Fig> = Vec::new();
+        let mut fib = Fic::default();
 
         let mut offset = 0;
 
@@ -1047,31 +1055,28 @@ impl FicDecoder {
                 break;
             }
 
+            let fig_data = &data[offset..offset + fig_length];
+
             // primary type: 0 / 1
-            match fig_type {
-                0 => {
-                    match Self::decode_fig0(&data[offset..offset + fig_length]) {
-                        Ok(fig) => figs.push(fig),
-                        Err(_e) => {}
-                    };
-                }
-                1 => {
-                    match Self::decode_fig1(&data[offset..offset + fig_length]) {
-                        Ok(fig) => figs.push(fig),
-                        Err(_e) => {}
-                    };
-                }
+            let fig = match fig_type {
+                0 => Self::decode_fig0(fig_data).ok(),
+                1 => Self::decode_fig1(fig_data).ok(),
                 _ => {
                     log::warn!("Unknown FIG type: {}", fig_type);
+                    None
                 }
-            }
+            };
+
+            fib.carried
+                .push(CarriedFig::new(fig_type, fig_data, fig.as_ref()));
+            fib.figs.extend(fig);
 
             offset += fig_length;
         }
 
-        // log::debug!("FicDecoder: {} figs", figs.len());
+        // log::debug!("FicDecoder: {} figs", fib.figs.len());
 
-        Ok(figs)
+        Ok(fib)
     }
 
     fn decode_fig0(data: &[u8]) -> Result<Fig, FigError> {
@@ -1167,6 +1172,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_fig0_5_with_a_single_language() {
+        let Fig::F0_5(fig) = FicDecoder::decode_fig0(&hex("05010f")).unwrap() else {
+            panic!("expected FIG 0/5");
+        };
+        assert_eq!(fig.services.len(), 1);
+        assert_eq!(fig.services[0].scid, 1);
+        assert_eq!(fig.services[0].language, tables::Language::from(0x0F));
+    }
+
+    #[test]
     fn parses_fig0_0_reconfiguration_announcement() {
         // EId 0x4FFF, change flags 11, CIF count 3 * 250 + 200, occurrence change 180
         let Fig::F0_0(fig) = FicDecoder::decode_fig0(&hex("004fffc3c8b4")).unwrap() else {
@@ -1193,7 +1208,7 @@ mod tests {
         fib[..6].copy_from_slice(&hex("05004fff0300"));
         let crc = utils::calc_crc16_ccitt(&fib[..30]);
         fib[30..].copy_from_slice(&crc.to_be_bytes());
-        assert_eq!(FicDecoder::decode_fib(&fib).unwrap().len(), 1);
+        assert_eq!(FicDecoder::decode_fib(&fib).unwrap().figs.len(), 1);
 
         fib[3] ^= 0x01;
         assert!(matches!(
@@ -1250,7 +1265,7 @@ mod tests {
         let crc = utils::calc_crc16_ccitt(&fib[..30]);
         fib[30..].copy_from_slice(&crc.to_be_bytes());
         assert!(matches!(
-            FicDecoder::decode_fib(&fib).unwrap()[0],
+            FicDecoder::decode_fib(&fib).unwrap().figs[0],
             Fig::F0_0(_)
         ));
     }

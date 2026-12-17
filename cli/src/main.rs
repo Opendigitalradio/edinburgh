@@ -395,6 +395,9 @@ impl DabEventHandler {
                         tracing::warn!("Could not send TUI update: {:?}", e);
                     }
                 }
+                DabEvent::FicStatsUpdated(s) => {
+                    tracing::trace!("FIC: {} / {} bytes used", s.used, s.capacity);
+                }
                 DabEvent::SpiServiceInformationReceived(si) => {
                     tracing::info!(
                         "[{:2}] SPI SI {} - {} services",

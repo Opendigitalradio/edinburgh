@@ -960,6 +960,7 @@ mod tests {
             cif_count,
             timestamp: None,
             figs: fic.figs,
+            carried: fic.carried,
             fibs: fic.fibs,
             fib_errors: fic.fib_errors,
             rfudf: vec![],
