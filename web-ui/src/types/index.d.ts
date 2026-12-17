@@ -5,6 +5,7 @@ export interface Ensemble {
   short_label?: string
   services: Service[]
   subchannels: Subchannel[]
+  announcements?: Announcement[]
 }
 
 export interface Subchannel {
@@ -32,11 +33,27 @@ export interface ProgrammeType {
   dynamic: boolean
 }
 
+// announcements that may interrupt a service (FIG 0/18)
+export interface AnnouncementSupport {
+  flags: number
+  types: string[]
+  clusters: number[]
+}
+
+// announcement going on (FIG 0/19)
+export interface Announcement {
+  cluster: number
+  flags: number
+  types: string[]
+  subchannel_id: number
+}
+
 export interface Service {
   sid: number
   label?: string
   short_label?: string
   pty?: ProgrammeType
+  announcement_support?: AnnouncementSupport
   // subchannel?: Subchannel
   components: ServiceComponent[]
   audioFormat?: AudioFormat

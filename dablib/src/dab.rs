@@ -14,7 +14,10 @@ mod utils;
 use datagroup::MscDataGroup;
 use derive_more::Debug;
 use ensemble::CIF_COUNT_MODULO;
-pub use ensemble::{Ensemble, PacketInfo, ProgrammeType, ServiceComponent, Subchannel, Transport};
+pub use ensemble::{
+    Announcement, AnnouncementSupport, Ensemble, PacketInfo, ProgrammeType, ServiceComponent,
+    Subchannel, Transport,
+};
 pub use frame::EdiTimestamp;
 use frame::{DetiTag, Frame, Tag};
 use log;

@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::fmt;
 
 use super::bus::{emit_event, DabEvent};
-use super::fic::{Fig, Fig0_0};
+use super::fic::{AnnouncementSwitching, Fig, Fig0_0};
 use super::frame::DetiTag;
 use super::msc::AudioFormat;
 use super::tables;
@@ -11,6 +11,12 @@ use super::tables;
 const ENTRY_TIMEOUT_FRAMES: u64 = 2000 / 24;
 /// how often expired entries are removed (40 frames = 960 ms)
 const SWEEP_INTERVAL_FRAMES: u64 = 40;
+/// an announcement is repeated once per second (§8.1.6.2) - it is over without this for 5 s
+/// (its end is normally signalled, but may be missed)
+const ANNOUNCEMENT_TIMEOUT_FRAMES: u64 = 5000 / 24;
+/// flag and cluster of alarm announcements
+const ALARM: u16 = 1;
+const ALARM_CLUSTER: u8 = 0xFF;
 /// the next configuration is only switched to when it was collected for at least this many
 /// frames: during a reconfiguration the next MCI is signalled within two 96 ms periods (§6.1)
 const NEXT_CONFIG_MIN_FRAMES: u64 = 2 * 96 / 24;
@@ -135,12 +141,36 @@ pub struct ProgrammeType {
     pub dynamic: bool,
 }
 
+/// Announcements that may interrupt a service (FIG 0/18)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AnnouncementSupport {
+    /// ASu flags
+    pub flags: u16,
+    pub types: Vec<&'static str>,
+    pub clusters: Vec<u8>,
+}
+
+/// An announcement going on (FIG 0/19)
+#[derive(Debug, Clone, Serialize)]
+pub struct Announcement {
+    /// services of this cluster are interrupted, 255: all (alarm)
+    pub cluster: u8,
+    /// ASw flags
+    pub flags: u16,
+    pub types: Vec<&'static str>,
+    /// sub-channel carrying the announcement
+    pub subchannel_id: u8,
+    #[serde(skip)]
+    last_seen: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Service {
     pub sid: u32,
     pub label: Option<String>,
     pub short_label: Option<String>,
     pub pty: Option<ProgrammeType>,
+    pub announcement_support: Option<AnnouncementSupport>,
     pub components: Vec<ServiceComponent>,
 }
 
@@ -153,6 +183,7 @@ pub struct Ensemble {
     pub short_label: Option<String>,
     pub services: Vec<Service>,
     pub subchannels: Vec<Subchannel>,
+    pub announcements: Vec<Announcement>,
     pub complete: bool,
     // FIG 0/3 by SCId - needed to place packet mode components announced in FIG 0/2
     #[serde(skip)]
@@ -202,6 +233,7 @@ impl Ensemble {
             short_label: None,
             services: Vec::new(),
             subchannels: Vec::new(),
+            announcements: Vec::new(),
             complete: false,
             packet_components: Vec::new(),
             frame: 0,
@@ -259,7 +291,7 @@ impl Ensemble {
             // SI of services introduced by the next configuration may be signalled in advance
             if matches!(
                 fig,
-                Fig::F0_5(_) | Fig::F0_17(_) | Fig::F1_1(_) | Fig::F1_5(_)
+                Fig::F0_5(_) | Fig::F0_17(_) | Fig::F0_18(_) | Fig::F1_1(_) | Fig::F1_5(_)
             ) {
                 if let Some(next) = &mut self.next {
                     next.mci.apply(fig, frame);
@@ -456,6 +488,30 @@ impl Ensemble {
                     }
                 }
             }
+            Fig::F0_18(fig) => {
+                for entry in &fig.services {
+                    let Some(service) =
+                        self.services.iter_mut().find(|s| s.sid == entry.sid as u32)
+                    else {
+                        continue;
+                    };
+
+                    let support = Some(AnnouncementSupport {
+                        flags: entry.flags,
+                        types: tables::announcement_types(entry.flags),
+                        clusters: entry.clusters.clone(),
+                    });
+                    if service.announcement_support != support {
+                        service.announcement_support = support;
+                        updated = true;
+                    }
+                }
+            }
+            Fig::F0_19(fig) => {
+                for entry in &fig.announcements {
+                    updated |= self.switch_announcement(entry, frame);
+                }
+            }
             Fig::F1_0(fig) => {
                 updated |= self.label.replace(fig.label.clone()) != Some(fig.label.clone());
                 updated |= self.short_label.replace(fig.short_label.clone())
@@ -479,6 +535,75 @@ impl Ensemble {
         }
 
         updated
+    }
+
+    // start, continuation or end of an announcement. returns true if the ensemble changed.
+    fn switch_announcement(&mut self, entry: &AnnouncementSwitching, frame: u64) -> bool {
+        let index = self
+            .announcements
+            .iter()
+            .position(|a| a.cluster == entry.cluster);
+
+        if entry.flags == 0 {
+            if let Some(index) = index {
+                log::info!("Ensemble: announcement in cluster {} ended", entry.cluster);
+                self.announcements.remove(index);
+            }
+            return index.is_some();
+        }
+
+        if let Some(index) = index {
+            let current = &mut self.announcements[index];
+            current.last_seen = frame;
+            if (current.flags, current.subchannel_id) == (entry.flags, entry.subchid) {
+                return false;
+            }
+            self.announcements.remove(index);
+        }
+
+        let types = tables::announcement_types(entry.flags);
+        log::info!(
+            "Ensemble: announcement in cluster {} on sub-channel {}: {}",
+            entry.cluster,
+            entry.subchid,
+            types.join(", ")
+        );
+        self.announcements.push(Announcement {
+            cluster: entry.cluster,
+            flags: entry.flags,
+            types,
+            subchannel_id: entry.subchid,
+            last_seen: frame,
+        });
+
+        true
+    }
+
+    /// The audio services that a receiver following TS 103 176 (7.3, 7.4, 7.6) interrupts for
+    /// the announcement, if its user has enabled the type. The one carrying it may be included.
+    pub fn interrupted_services(&self, announcement: &Announcement) -> Vec<&Service> {
+        let Announcement { cluster, flags, .. } = *announcement;
+        let alarm = cluster == ALARM_CLUSTER;
+
+        // ignored: several types, alarms in other clusters or while not enabled (FIG 0/0)
+        let valid = flags.count_ones() == 1
+            && alarm == (flags == ALARM)
+            && (!alarm || self.al_flag == Some(true));
+
+        self.services
+            .iter()
+            .filter(|_| valid)
+            .filter(|s| {
+                let mut components = s.components.iter();
+                components.any(|c| c.transport == Transport::StreamAudio)
+            })
+            .filter(|s| {
+                alarm
+                    || s.announcement_support
+                        .as_ref()
+                        .is_some_and(|a| a.flags & flags != 0 && a.clusters.contains(&cluster))
+            })
+            .collect()
     }
 
     fn is_next_config(fig: &Fig) -> bool {
@@ -533,7 +658,7 @@ impl Ensemble {
     }
 
     // replace the current MCI with the next configuration. SI and data not repeated in the
-    // next configuration (labels, programme types, languages, audio format) are kept for unchanged services and
+    // next configuration (labels, programme types, announcement support, languages, audio format) are kept for unchanged services and
     // components. returns true if the ensemble changed.
     fn reconfigure(&mut self) -> bool {
         let Some(change) = self.change.take() else {
@@ -572,6 +697,9 @@ impl Ensemble {
                 }
                 if service.pty.is_none() {
                     service.pty = old.pty.clone();
+                }
+                if service.announcement_support.is_none() {
+                    service.announcement_support = old.announcement_support.clone();
                 }
                 for c in &mut service.components {
                     let Some(o) = old.components.iter().find(|o| o.is_same(c)) else {
@@ -619,6 +747,15 @@ impl Ensemble {
 
         let subchannels = self.subchannels.len();
         let components = self.components().count();
+        let announcements = self.announcements.len();
+
+        let frame = self.frame;
+        self.announcements
+            .retain(|a| frame - a.last_seen <= ANNOUNCEMENT_TIMEOUT_FRAMES);
+        let removed_announcements = announcements - self.announcements.len();
+        if removed_announcements > 0 {
+            log::warn!("Ensemble: {removed_announcements} announcements without signalled end");
+        }
 
         self.subchannels.retain(|sc| sc.last_seen >= oldest);
         self.packet_components.retain(|p| p.last_seen >= oldest);
@@ -644,7 +781,7 @@ impl Ensemble {
             );
         }
 
-        removed_subchannels + removed_components > 0
+        removed_subchannels + removed_components + removed_announcements > 0
     }
 
     fn components(&self) -> impl Iterator<Item = &ServiceComponent> {
@@ -722,6 +859,7 @@ impl Ensemble {
                     label: None,
                     short_label: None,
                     pty: None,
+                    announcement_support: None,
                     components: vec![component],
                 });
             }
@@ -774,6 +912,7 @@ impl Ensemble {
         self.short_label = None;
         self.services.clear();
         self.subchannels.clear();
+        self.announcements.clear();
         self.packet_components.clear();
         self.complete = false;
         self.change = None;
@@ -908,6 +1047,77 @@ mod tests {
         feed(&mut e, fib(0, &["114f32001f"]));
         let pty = e.services[0].pty.as_ref().unwrap();
         assert_eq!((pty.code, pty.name), (31, None));
+    }
+
+    // two services with traffic announcements: 0x4F32 in cluster 1 and 2, 0x4F33 in cluster 2,
+    // one without (0x4F34)
+    fn with_announcement_support() -> Ensemble {
+        let mut e = Ensemble::new();
+        feed(
+            &mut e,
+            fib(0, &["024f32013f064f33013f0a4f34013f0e", "004fff0300"]),
+        );
+        feed(&mut e, fib(0, &["124f3200020201024f3300020102"]));
+        e
+    }
+
+    fn interrupted(e: &Ensemble) -> Vec<Vec<u32>> {
+        e.announcements
+            .iter()
+            .map(|a| e.interrupted_services(a).iter().map(|s| s.sid).collect())
+            .collect()
+    }
+
+    #[test]
+    fn follows_announcements_from_start_to_end() {
+        let mut e = with_announcement_support();
+        let support = e.services[0].announcement_support.as_ref().unwrap();
+        assert_eq!(support.types, ["Road Traffic flash"]);
+        assert_eq!(support.clusters, [1, 2]);
+        assert!(e.services[2].announcement_support.is_none());
+
+        // traffic in cluster 2 on sub-channel 1, weather in cluster 1 is not supported
+        feed(&mut e, fib(0, &["1302000281", "1301002081"]));
+        assert_eq!(e.announcements[0].types, ["Road Traffic flash"]);
+        assert_eq!(e.announcements[0].subchannel_id, 1);
+        assert_eq!(interrupted(&e), [vec![0x4F32, 0x4F33], vec![]]);
+
+        feed(&mut e, fib(0, &["1302000081"]));
+        assert_eq!(e.announcements.len(), 1);
+        assert_eq!(e.announcements[0].cluster, 1);
+    }
+
+    #[test]
+    fn ends_announcements_that_are_no_longer_repeated() {
+        let mut e = with_announcement_support();
+        let services = || fib(0, &["024f32013f064f33013f0a4f34013f0e"]);
+        feed(&mut e, fib(0, &["1302000281"]));
+        let start = e.frame;
+
+        while e.frame < start + ANNOUNCEMENT_TIMEOUT_FRAMES {
+            feed(&mut e, services());
+        }
+        assert_eq!(e.announcements.len(), 1);
+        while e.frame < start + ANNOUNCEMENT_TIMEOUT_FRAMES + SWEEP_INTERVAL_FRAMES {
+            feed(&mut e, services());
+        }
+        assert!(e.announcements.is_empty());
+        assert_eq!(e.services.len(), 3);
+    }
+
+    #[test]
+    fn alarms_interrupt_all_services_if_enabled() {
+        let mut e = with_announcement_support();
+        // Al flag 0
+        feed(&mut e, fib(0, &["13ff000181"]));
+        assert_eq!(interrupted(&e), [vec![]]);
+        // Al flag 1
+        feed(&mut e, fib(0, &["004fff2300"]));
+        assert_eq!(interrupted(&e), [vec![0x4F32, 0x4F33, 0x4F34]]);
+
+        // in another cluster, or with a second type
+        feed(&mut e, fib(0, &["13ff000081", "1302000181", "1301000681"]));
+        assert_eq!(interrupted(&e), [vec![], vec![]]);
     }
 
     #[test]

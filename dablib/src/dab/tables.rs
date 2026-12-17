@@ -364,6 +364,30 @@ pub fn programme_type(code: u8) -> Option<&'static str> {
     PROGRAMME_TYPES.get(code as usize).copied()
 }
 
+// TS 101 756 table 14, by bit of the ASu / ASw flags (11 to 15 are reserved)
+const ANNOUNCEMENT_TYPES: [&str; 11] = [
+    "Alarm",
+    "Road Traffic flash",
+    "Transport flash",
+    "Warning/Service",
+    "News flash",
+    "Area weather flash",
+    "Event announcement",
+    "Special event",
+    "Programme Information",
+    "Sport report",
+    "Financial report",
+];
+
+/// names of the announcement types in ASu / ASw flags (FIG 0/18, 0/19), without reserved ones
+pub fn announcement_types(flags: u16) -> Vec<&'static str> {
+    let names = ANNOUNCEMENT_TYPES.iter().enumerate();
+    names
+        .filter(|(bit, _)| flags & (1 << bit) != 0)
+        .map(|(_, name)| *name)
+        .collect()
+}
+
 pub static EBU_LATIN_TO_UNICODE: [u16; 256] = [
     0x0000, 0x0118, 0x012E, 0x0172, 0x0102, 0x0116, 0x010E, 0x0218, 0x021A, 0x010A, 0x000A, 0x000B,
     0x0120, 0x0139, 0x017B, 0x0143, 0x0105, 0x0119, 0x012F, 0x0173, 0x0103, 0x0117, 0x010F, 0x0219,

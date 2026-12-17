@@ -731,6 +731,87 @@ impl Fig0_17 {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct Fig0_18 {
+    base: Fig0,
+    pub services: Vec<ServiceAnnouncements>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ServiceAnnouncements {
+    pub sid: u16,
+    /// ASu flags: types of announcements that may interrupt the service
+    pub flags: u16,
+    pub clusters: Vec<u8>,
+}
+
+impl Fig0_18 {
+    // FIG 0/18 - Announcement support (SI)
+    pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
+        if data.len() < 5 {
+            return Err(FigError::InvalidSize { l: data.len() });
+        }
+
+        let mut services = Vec::new();
+        let mut rest = data;
+
+        while let Some((&[s0, s1, f0, f1, n], tail)) = rest.split_first_chunk() {
+            let Some((clusters, tail)) = tail.split_at_checked((n & 0x07) as usize) else {
+                log::warn!("FIG0/18: clusters exceed the FIG");
+                break;
+            };
+            services.push(ServiceAnnouncements {
+                sid: u16::from_be_bytes([s0, s1]),
+                flags: u16::from_be_bytes([f0, f1]),
+                clusters: clusters.to_vec(),
+            });
+            rest = tail;
+        }
+
+        Ok(Self { base, services })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Fig0_19 {
+    base: Fig0,
+    pub announcements: Vec<AnnouncementSwitching>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct AnnouncementSwitching {
+    pub cluster: u8,
+    /// ASw flags: type of the announcement, 0 at its end
+    pub flags: u16,
+    pub subchid: u8,
+}
+
+impl Fig0_19 {
+    // FIG 0/19 - Announcement switching (SI)
+    pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
+        if data.len() < 4 {
+            return Err(FigError::InvalidSize { l: data.len() });
+        }
+
+        let announcements = data
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&[cluster, f0, f1, sub]| AnnouncementSwitching {
+                cluster,
+                flags: u16::from_be_bytes([f0, f1]),
+                // the new flag (0x80) is to be ignored (TS 103 176, 7.3.10)
+                subchid: sub & 0x3F,
+            })
+            .collect();
+
+        Ok(Self {
+            base,
+            announcements,
+        })
+    }
+}
+
 // FIG 1s
 #[derive(Debug, Serialize)]
 pub struct Fig1_0 {
@@ -870,6 +951,8 @@ pub enum Fig {
     F0_10(Fig0_10),
     F0_13(Fig0_13),
     F0_17(Fig0_17),
+    F0_18(Fig0_18),
+    F0_19(Fig0_19),
     //
     F1_0(Fig1_0),
     F1_1(Fig1_1),
@@ -1018,6 +1101,8 @@ impl FicDecoder {
             10 => Ok(Fig::F0_10(Fig0_10::from_bytes(base, &data[1..])?)),
             13 => Ok(Fig::F0_13(Fig0_13::from_bytes(base, &data[1..])?)),
             17 => Ok(Fig::F0_17(Fig0_17::from_bytes(base, &data[1..])?)),
+            18 => Ok(Fig::F0_18(Fig0_18::from_bytes(base, &data[1..])?)),
+            19 => Ok(Fig::F0_19(Fig0_19::from_bytes(base, &data[1..])?)),
             _ => Err(FigError::Unsupported { kind: ext }),
         }
     }
@@ -1250,6 +1335,51 @@ mod tests {
             panic!("expected FIG 0/9");
         };
         assert_eq!(fig.ecc, 0xE1);
+    }
+
+    #[test]
+    fn parses_fig0_18_announcement_support() {
+        // captured: hr Radio, the last service has two clusters
+        let data = hex("12d8640002020319d8610002020809d7640002021c1f");
+        let Fig::F0_18(fig) = FicDecoder::decode_fig0(&data).unwrap() else {
+            panic!("expected FIG 0/18");
+        };
+        let support = |sid, clusters: &[u8]| ServiceAnnouncements {
+            sid,
+            flags: 2,
+            clusters: clusters.to_vec(),
+        };
+        assert_eq!(
+            fig.services,
+            vec![
+                support(0xD864, &[0x03, 0x19]),
+                support(0xD861, &[0x08, 0x09]),
+                support(0xD764, &[0x1C, 0x1F]),
+            ]
+        );
+
+        // the second service is truncated
+        let Fig::F0_18(fig) = FicDecoder::decode_fig0(&data[..13]).unwrap() else {
+            panic!("expected FIG 0/18");
+        };
+        assert_eq!(fig.services.len(), 1);
+    }
+
+    #[test]
+    fn parses_fig0_19_announcement_switching() {
+        // captured: hr Radio, traffic in two clusters
+        let Fig::F0_19(fig) = FicDecoder::decode_fig0(&hex("131100028c1a00028b")).unwrap() else {
+            panic!("expected FIG 0/19");
+        };
+        let traffic = |cluster, subchid| AnnouncementSwitching {
+            cluster,
+            flags: 2,
+            subchid,
+        };
+        assert_eq!(
+            fig.announcements,
+            vec![traffic(0x11, 12), traffic(0x1A, 11)]
+        );
     }
 
     #[test]
