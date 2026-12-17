@@ -8,6 +8,8 @@ use std::fmt;
 use thiserror::Error;
 
 const FPAD_LEN: usize = 2;
+/// logical frames of a DAB+ super frame
+pub(super) const SUPERFRAME_FRAMES: usize = 5;
 
 #[derive(Debug, Error)]
 pub enum FormatError {
@@ -377,6 +379,12 @@ impl AacpExctractor {
     // (re-)detect the audio format from the superframe header. the header is protected by
     // the fire code, so a change of the format bits (DAC rate, SBR, channel mode, PS) means
     // the encoder configuration changed.
+    /// Frames were lost, too many to replace them: look for the next super frame.
+    pub(super) fn discard(&mut self) {
+        self.f_count = 0;
+        self.pad_decoder.lost();
+    }
+
     fn update_audio_format(&mut self) {
         let header = self.sf_buff[2] & 0x78;
 
@@ -556,6 +564,47 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn an_empty_frame_in_place_of_a_lost_one_only_costs_its_aus() {
+        let mut ex = AacpExctractor::new(1);
+        let mut sf = superframe(48, 0x60, 3, 6);
+        // AUs with content, the second frame (48..96) has parts of two of them
+        for (start, end) in [(6, 77), (77, 148), (148, 220)] {
+            sf[start..end - 2].fill(1);
+            let crc = calc_crc16_ccitt(&sf[start..end - 2]);
+            sf[end - 2..end].copy_from_slice(&crc.to_be_bytes());
+        }
+        // the header checksum covers the start of the first AU
+        let crc = calc_crc_fire_code(&sf[2..11]);
+        sf[0..2].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(feed(&mut ex, &sf).unwrap().frames.len(), 3);
+
+        let mut damaged = sf.clone();
+        damaged[48..96].fill(0);
+        assert_eq!(feed(&mut ex, &damaged).unwrap().frames.len(), 1);
+        assert_eq!(feed(&mut ex, &sf).unwrap().frames.len(), 3);
+    }
+
+    // number of super frames completed by frames of 48 bytes
+    fn complete(ex: &mut AacpExctractor, frames: &[u8]) -> usize {
+        frames
+            .chunks(48)
+            .filter(|f| matches!(block_on(ex.feed(f, 48)), Ok(FeedResult::Complete(_))))
+            .count()
+    }
+
+    #[test]
+    fn decodes_the_next_super_frame_after_discard() {
+        let mut ex = AacpExctractor::new(1);
+        let sf = superframe(48, 0x60, 3, 6);
+
+        // two frames, more than a super frame missing, the last two of another one
+        assert_eq!(complete(&mut ex, &sf[..2 * 48]), 0);
+        ex.discard();
+        assert_eq!(complete(&mut ex, &sf[3 * 48..]), 0);
+        assert_eq!(complete(&mut ex, &sf), 1);
     }
 
     #[test]

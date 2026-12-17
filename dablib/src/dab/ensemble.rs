@@ -15,7 +15,7 @@ const SWEEP_INTERVAL_FRAMES: u64 = 40;
 /// frames: during a reconfiguration the next MCI is signalled within two 96 ms periods (§6.1)
 const NEXT_CONFIG_MIN_FRAMES: u64 = 2 * 96 / 24;
 /// CIF count modulo (FIG 0/0, deti DLFC) and modulo of its lower part (occurrence change)
-const CIF_COUNT_MODULO: u64 = 5000;
+pub(super) const CIF_COUNT_MODULO: u64 = 5000;
 const CIF_COUNT_LOWER_MODULO: u64 = 250;
 
 /// FIG 0/0 change flags: parts of the next configuration that are signalled

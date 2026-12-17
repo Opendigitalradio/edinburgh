@@ -13,11 +13,12 @@ mod utils;
 
 use datagroup::MscDataGroup;
 use derive_more::Debug;
+use ensemble::CIF_COUNT_MODULO;
 pub use ensemble::{Ensemble, PacketInfo, ProgrammeType, ServiceComponent, Subchannel, Transport};
 pub use frame::EdiTimestamp;
 use frame::{DetiTag, Frame, Tag};
 use log;
-use msc::{AacpExctractor, FeedResult};
+use msc::{AacpExctractor, FeedResult, SUPERFRAME_FRAMES};
 use packet::PacketDecoder;
 use serde::Serialize;
 use spi::SpiDecoder;
@@ -145,6 +146,13 @@ pub struct DabSource {
     #[debug(skip)]
     on_aac_segment: Option<AacpSegmentCallback>,
     stats: DabStats,
+    last_cif_count: Option<u16>,
+}
+
+/// number of frames missing between two frame counts (DLFC)
+fn missing_frames(last: u16, current: u16) -> usize {
+    let modulo = CIF_COUNT_MODULO as usize;
+    (current as usize + 2 * modulo - last as usize - 1) % modulo
 }
 
 impl DabSource {
@@ -161,6 +169,7 @@ impl DabSource {
             on_ensemble_update,
             on_aac_segment,
             stats,
+            last_cif_count: None,
         }
     }
 
@@ -174,6 +183,17 @@ impl DabSource {
             })
         });
         self.stats.feed(data, deti);
+
+        // without timing information nothing is known to be missing
+        let cif_count = deti.map(|tag| tag.cif_count);
+        let missing = match (self.last_cif_count, cif_count) {
+            (Some(last), Some(current)) => missing_frames(last, current),
+            _ => 0,
+        };
+        self.last_cif_count = cif_count.or(self.last_cif_count);
+        if missing > 0 {
+            log::warn!("DabSource: {missing} frames missing");
+        }
 
         match frame {
             Ok(frame) => {
@@ -219,26 +239,43 @@ impl DabSource {
 
                             match &mut sc.decoder {
                                 SubchannelDecoder::Audio(extractor) => {
-                                    match extractor.feed(slice_data, slice_len).await {
-                                        Ok(FeedResult::Complete(r)) => {
-                                            // "inject" audio format into ensemble
-                                            if r.audio_format.is_some() {
-                                                self.ensemble
-                                                    .update_audio_format(r.scid, r.audio_format);
-                                            }
+                                    // empty frames in place of the missing ones keep the
+                                    // alignment: only the AUs in them are lost
+                                    let empty = vec![0; slice_len];
+                                    let fill = if missing < SUPERFRAME_FRAMES {
+                                        missing
+                                    } else {
+                                        extractor.discard();
+                                        0
+                                    };
+                                    let frames = std::iter::repeat_n(empty.as_slice(), fill)
+                                        .chain([slice_data]);
+                                    for data in frames {
+                                        match extractor.feed(data, slice_len).await {
+                                            Ok(FeedResult::Complete(r)) => {
+                                                // "inject" audio format into ensemble
+                                                if r.audio_format.is_some() {
+                                                    self.ensemble.update_audio_format(
+                                                        r.scid,
+                                                        r.audio_format,
+                                                    );
+                                                }
 
-                                            // audio frames
-                                            for frame in r.frames {
-                                                let aac_frame = AacpFrame::from_bytes(scid, frame);
-                                                if let Some(ref mut callback) = self.on_aac_segment
-                                                {
-                                                    callback(&aac_frame);
+                                                // audio frames
+                                                for frame in r.frames {
+                                                    let aac_frame =
+                                                        AacpFrame::from_bytes(scid, frame);
+                                                    if let Some(ref mut callback) =
+                                                        self.on_aac_segment
+                                                    {
+                                                        callback(&aac_frame);
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Ok(FeedResult::Buffering) => {}
-                                        Err(err) => {
-                                            log::warn!("Error feeding frame: {}", err);
+                                            Ok(FeedResult::Buffering) => {}
+                                            Err(err) => {
+                                                log::warn!("Error feeding frame: {}", err);
+                                            }
                                         }
                                     }
                                 }
@@ -326,5 +363,21 @@ impl DabSource {
         log::info!("DabSource: reset");
         self.ensemble.reset();
         self.subchannels.clear();
+        self.last_cif_count = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_frames;
+
+    #[test]
+    fn counts_missing_frames_across_the_overflow() {
+        assert_eq!(missing_frames(7, 8), 0);
+        assert_eq!(missing_frames(7, 10), 2);
+        assert_eq!(missing_frames(4999, 0), 0);
+        assert_eq!(missing_frames(4998, 1), 2);
+        // repeated, or another source: not a gap that can be filled
+        assert_eq!(missing_frames(7, 7), 4999);
     }
 }
