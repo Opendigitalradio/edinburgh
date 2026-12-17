@@ -688,6 +688,49 @@ impl Fig0_13 {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct Fig0_17 {
+    base: Fig0,
+    pub services: Vec<ServicePty>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ServicePty {
+    pub sid: u16,
+    /// S/D flag: the code follows the items within a programme
+    pub dynamic: bool,
+    /// international code
+    pub code: u8,
+}
+
+impl Fig0_17 {
+    // FIG 0/17 - Programme type (SI)
+    pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
+        if data.len() < 4 {
+            return Err(FigError::InvalidSize { l: data.len() });
+        }
+
+        let mut services = Vec::new();
+
+        for &[sid_hi, sid_lo, flags, code] in data.as_chunks().0 {
+            // reserved, the layout of the rest of the FIG is undefined if set
+            if flags & 0x30 != 0 {
+                log::debug!("FIG0/17: reserved flags set: 0x{flags:02X}");
+                break;
+            }
+
+            services.push(ServicePty {
+                sid: u16::from_be_bytes([sid_hi, sid_lo]),
+                dynamic: flags & 0x80 != 0,
+                // 5 bits, and the bit reserved for extending the code range
+                code: code & 0x3F,
+            });
+        }
+
+        Ok(Self { base, services })
+    }
+}
+
 // FIG 1s
 #[derive(Debug, Serialize)]
 pub struct Fig1_0 {
@@ -826,6 +869,7 @@ pub enum Fig {
     F0_9(Fig0_9),
     F0_10(Fig0_10),
     F0_13(Fig0_13),
+    F0_17(Fig0_17),
     //
     F1_0(Fig1_0),
     F1_1(Fig1_1),
@@ -850,8 +894,21 @@ pub enum FicError {
     #[error("Invalid FIC size: {l}")]
     SizeInvalid { l: usize },
 
+    #[error("FIB CRC mismatch")]
+    FibCrcMismatch,
+
     #[error("FIG error: {0}")]
     FigError(#[from] FigError), // converts FigError to FicError
+}
+
+/// Content of the FIC of one frame
+#[derive(Debug, Default)]
+pub struct Fic {
+    pub figs: Vec<Fig>,
+    /// number of FIBs, including those with errors
+    pub fibs: usize,
+    /// FIBs discarded because of a CRC mismatch
+    pub fib_errors: usize,
 }
 
 #[derive(Debug)]
@@ -861,18 +918,26 @@ pub struct FicDecoder {
 }
 
 impl FicDecoder {
-    pub fn from_bytes(data: &[u8]) -> Result<Vec<Fig>, FicError> {
+    pub fn from_bytes(data: &[u8]) -> Result<Fic, FicError> {
         if !data.len().is_multiple_of(32) {
             return Err(FicError::SizeInvalid { l: data.len() });
         }
 
-        let mut figs: Vec<Fig> = Vec::new();
+        let mut fic = Fic::default();
 
         for chunk in data.chunks(32) {
-            figs.extend(Self::decode_fib(chunk)?);
+            fic.fibs += 1;
+            match Self::decode_fib(chunk) {
+                Ok(figs) => fic.figs.extend(figs),
+                Err(FicError::FibCrcMismatch) => {
+                    log::warn!("FicDecoder: Discarding FIB due to CRC mismatch");
+                    fic.fib_errors += 1;
+                }
+                Err(e) => return Err(e),
+            }
         }
 
-        Ok(figs)
+        Ok(fic)
     }
 
     fn decode_fib(data: &[u8]) -> Result<Vec<Fig>, FicError> {
@@ -880,8 +945,7 @@ impl FicDecoder {
         let crc_calculated = utils::calc_crc16_ccitt(&data[..30]);
 
         if crc_stored != crc_calculated {
-            log::warn!("FicDecoder: Discarding FIB due to CRC mismatch");
-            return Ok(Vec::new());
+            return Err(FicError::FibCrcMismatch);
         }
 
         let mut figs: Vec<Fig> = Vec::new();
@@ -953,6 +1017,7 @@ impl FicDecoder {
             9 => Ok(Fig::F0_9(Fig0_9::from_bytes(base, &data[1..])?)),
             10 => Ok(Fig::F0_10(Fig0_10::from_bytes(base, &data[1..])?)),
             13 => Ok(Fig::F0_13(Fig0_13::from_bytes(base, &data[1..])?)),
+            17 => Ok(Fig::F0_17(Fig0_17::from_bytes(base, &data[1..])?)),
             _ => Err(FigError::Unsupported { kind: ext }),
         }
     }
@@ -1046,7 +1111,48 @@ mod tests {
         assert_eq!(FicDecoder::decode_fib(&fib).unwrap().len(), 1);
 
         fib[3] ^= 0x01;
-        assert!(FicDecoder::decode_fib(&fib).unwrap().is_empty());
+        assert!(matches!(
+            FicDecoder::decode_fib(&fib),
+            Err(FicError::FibCrcMismatch)
+        ));
+    }
+
+    #[test]
+    fn counts_fibs_with_crc_errors() {
+        let mut good = vec![0xFF; 32];
+        good[..6].copy_from_slice(&hex("05004fff0300"));
+        let crc = utils::calc_crc16_ccitt(&good[..30]);
+        good[30..].copy_from_slice(&crc.to_be_bytes());
+        let mut bad = good.clone();
+        bad[3] ^= 0x01;
+
+        // the FIBs around the one with the error are still decoded
+        let fic = FicDecoder::from_bytes(&[good.clone(), bad, good].concat()).unwrap();
+        assert_eq!((fic.fibs, fic.fib_errors, fic.figs.len()), (3, 1, 2));
+    }
+
+    #[test]
+    fn parses_fig0_17_programme_types() {
+        let pty = |sid, dynamic, code| ServicePty { sid, dynamic, code };
+
+        // captured: dynamic (Swiss ensemble) and static (German ensemble)
+        let Fig::F0_17(fig) = FicDecoder::decode_fig0(&hex("114f2c800f4de68009")).unwrap() else {
+            panic!("expected FIG 0/17");
+        };
+        assert_eq!(
+            fig.services,
+            vec![pty(0x4F2C, true, 15), pty(0x4DE6, true, 9)]
+        );
+        let Fig::F0_17(fig) = FicDecoder::decode_fig0(&hex("11dd1b000a1711001b")).unwrap() else {
+            panic!("expected FIG 0/17");
+        };
+        assert_eq!(
+            fig.services,
+            vec![pty(0xDD1B, false, 10), pty(0x1711, false, 27)]
+        );
+
+        // truncated
+        assert!(FicDecoder::decode_fig0(&hex("114f2c80")).is_err());
     }
 
     #[test]

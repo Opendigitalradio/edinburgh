@@ -125,11 +125,22 @@ struct NextConfig {
     since: u64,
 }
 
+/// Programme type (PTy) of a service (FIG 0/17)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProgrammeType {
+    pub code: u8,
+    /// None for codes that are not in use
+    pub name: Option<&'static str>,
+    /// the code follows the items within a programme, otherwise it is its overall genre
+    pub dynamic: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Service {
     pub sid: u32,
     pub label: Option<String>,
     pub short_label: Option<String>,
+    pub pty: Option<ProgrammeType>,
     pub components: Vec<ServiceComponent>,
 }
 
@@ -246,7 +257,10 @@ impl Ensemble {
             updated |= self.apply(fig, frame);
 
             // SI of services introduced by the next configuration may be signalled in advance
-            if matches!(fig, Fig::F0_5(_) | Fig::F1_1(_) | Fig::F1_5(_)) {
+            if matches!(
+                fig,
+                Fig::F0_5(_) | Fig::F0_17(_) | Fig::F1_1(_) | Fig::F1_5(_)
+            ) {
                 if let Some(next) = &mut self.next {
                     next.mci.apply(fig, frame);
                 }
@@ -423,6 +437,25 @@ impl Ensemble {
                     }
                 }
             }
+            Fig::F0_17(fig) => {
+                for entry in &fig.services {
+                    let Some(service) =
+                        self.services.iter_mut().find(|s| s.sid == entry.sid as u32)
+                    else {
+                        continue;
+                    };
+
+                    let pty = Some(ProgrammeType {
+                        code: entry.code,
+                        name: tables::programme_type(entry.code),
+                        dynamic: entry.dynamic,
+                    });
+                    if service.pty != pty {
+                        service.pty = pty;
+                        updated = true;
+                    }
+                }
+            }
             Fig::F1_0(fig) => {
                 updated |= self.label.replace(fig.label.clone()) != Some(fig.label.clone());
                 updated |= self.short_label.replace(fig.short_label.clone())
@@ -500,7 +533,7 @@ impl Ensemble {
     }
 
     // replace the current MCI with the next configuration. SI and data not repeated in the
-    // next configuration (labels, languages, audio format) are kept for unchanged services and
+    // next configuration (labels, programme types, languages, audio format) are kept for unchanged services and
     // components. returns true if the ensemble changed.
     fn reconfigure(&mut self) -> bool {
         let Some(change) = self.change.take() else {
@@ -536,6 +569,9 @@ impl Ensemble {
                 if service.label.is_none() {
                     service.label = old.label.clone();
                     service.short_label = old.short_label.clone();
+                }
+                if service.pty.is_none() {
+                    service.pty = old.pty.clone();
                 }
                 for c in &mut service.components {
                     let Some(o) = old.components.iter().find(|o| o.is_same(c)) else {
@@ -685,6 +721,7 @@ impl Ensemble {
                     sid: entry.sid,
                     label: None,
                     short_label: None,
+                    pty: None,
                     components: vec![component],
                 });
             }
@@ -779,10 +816,13 @@ mod tests {
     }
 
     fn feed_at(ensemble: &mut Ensemble, cif_count: u16, fib: Vec<u8>) {
+        let fic = FicDecoder::from_bytes(&fib).unwrap();
         let tag = DetiTag {
             cif_count,
             atstf: vec![],
-            figs: FicDecoder::from_bytes(&fib).unwrap(),
+            figs: fic.figs,
+            fibs: fic.fibs,
+            fib_errors: fic.fib_errors,
             rfudf: vec![],
         };
         block_on(ensemble.feed(&tag));
@@ -840,6 +880,34 @@ mod tests {
             vec![tables::UserApplication::Sls]
         );
         assert!(svc.components[1].user_apps.is_empty());
+    }
+
+    #[test]
+    fn follows_the_programme_type_of_a_service() {
+        let mut e = Ensemble::new();
+
+        // unknown service: ignored
+        feed(&mut e, fib(0, &["114f32800f"]));
+        assert!(e.services.is_empty());
+
+        feed(&mut e, fib(0, &["024f32013f06", "114f32800f"]));
+        assert_eq!(
+            e.services[0].pty,
+            Some(ProgrammeType {
+                code: 15,
+                name: Some("Other Music"),
+                dynamic: true
+            })
+        );
+
+        feed(&mut e, fib(0, &["114f320001"]));
+        let pty = e.services[0].pty.as_ref().unwrap();
+        assert_eq!((pty.name, pty.dynamic), (Some("News"), false));
+
+        // a code that is not in use
+        feed(&mut e, fib(0, &["114f32001f"]));
+        let pty = e.services[0].pty.as_ref().unwrap();
+        assert_eq!((pty.code, pty.name), (31, None));
     }
 
     #[test]

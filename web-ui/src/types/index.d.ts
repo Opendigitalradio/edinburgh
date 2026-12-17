@@ -25,10 +25,18 @@ export interface ServiceComponent {
   user_apps?: string[] // or Types.UserApplication if enum-based
 }
 
+// programme type (FIG 0/17)
+export interface ProgrammeType {
+  code: number
+  name?: string
+  dynamic: boolean
+}
+
 export interface Service {
   sid: number
   label?: string
   short_label?: string
+  pty?: ProgrammeType
   // subchannel?: Subchannel
   components: ServiceComponent[]
   audioFormat?: AudioFormat

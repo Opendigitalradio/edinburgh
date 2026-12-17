@@ -13,9 +13,8 @@ mod utils;
 
 use datagroup::MscDataGroup;
 use derive_more::Debug;
-pub use ensemble::{Ensemble, PacketInfo, ServiceComponent, Subchannel, Transport};
-use frame::Frame;
-use frame::Tag;
+pub use ensemble::{Ensemble, PacketInfo, ProgrammeType, ServiceComponent, Subchannel, Transport};
+use frame::{DetiTag, Frame, Tag};
 use log;
 use msc::{AacpExctractor, FeedResult};
 use packet::PacketDecoder;
@@ -90,6 +89,10 @@ pub struct DabStats {
     pub rx_rate: usize,
     pub rx_bytes: u64,
     pub rx_frames: u64,
+    /// FIBs received, including those with errors
+    pub fibs: u64,
+    /// FIBs discarded because of a CRC mismatch
+    pub fib_errors: u64,
 }
 
 impl Default for DabStats {
@@ -104,6 +107,8 @@ impl DabStats {
             rx_rate: 0,
             rx_bytes: 0,
             rx_frames: 0,
+            fibs: 0,
+            fib_errors: 0,
         }
     }
     pub fn feed(&mut self, data: &[u8]) {
@@ -113,6 +118,12 @@ impl DabStats {
         self.rx_frames += 1;
 
         emit_event(DabEvent::DabStatsUpdated(self.clone()));
+    }
+
+    // count the FIBs of a frame - reported with the event of the next frame
+    fn feed_fic(&mut self, tag: &DetiTag) {
+        self.fibs += tag.fibs as u64;
+        self.fib_errors += tag.fib_errors as u64;
     }
 }
 
@@ -157,6 +168,7 @@ impl DabSource {
                 for tag in &frame.tags {
                     match tag {
                         Tag::Deti(tag) => {
+                            self.stats.feed_fic(tag);
                             if self.ensemble.feed(tag).await {
                                 if self.ensemble.take_replaced() {
                                     // decoders (PAD, MOT, SPI, audio format) of the old ensemble

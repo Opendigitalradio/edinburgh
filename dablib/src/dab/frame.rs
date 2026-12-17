@@ -3,7 +3,7 @@ use log;
 use serde::Serialize;
 use thiserror::Error;
 
-use super::fic::{FicDecoder, Fig};
+use super::fic::{Fic, FicDecoder, Fig};
 
 #[derive(Debug, Error)]
 pub enum FrameDecodeError {
@@ -148,6 +148,9 @@ pub struct DetiTag {
     pub cif_count: u16,
     pub atstf: Vec<u8>,
     pub figs: Vec<Fig>,
+    /// number of FIBs in the FIC, and how many of them were discarded (CRC mismatch)
+    pub fibs: usize,
+    pub fib_errors: usize,
     pub rfudf: Vec<u8>,
 }
 
@@ -194,7 +197,7 @@ impl DetiTag {
 
         // just dummy values for now
         let atstf = vec![];
-        let mut figs = vec![];
+        let mut fic = Fic::default();
         let rfudf = vec![];
 
         if has_ficf {
@@ -202,9 +205,7 @@ impl DetiTag {
             let fic_data = &value[fic_start..fic_start + fic_len];
 
             match FicDecoder::from_bytes(fic_data) {
-                Ok(_figs) => {
-                    figs.extend(_figs);
-                }
+                Ok(decoded) => fic = decoded,
                 Err(e) => {
                     log::error!("Error decoding FIC: {:?}", e);
                 }
@@ -214,7 +215,9 @@ impl DetiTag {
         Ok(Self {
             cif_count,
             atstf,
-            figs,
+            figs: fic.figs,
+            fibs: fic.fibs,
+            fib_errors: fic.fib_errors,
             rfudf,
         })
     }
