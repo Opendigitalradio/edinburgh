@@ -16,11 +16,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-use shared::dab::bus::DabEvent;
-use shared::dab::spi::{
+use dablib::dab::bus::DabEvent;
+use dablib::dab::spi::{
     SpiProgrammeInformation, SpiRawObject, SpiServiceInformation, SpiServiceLogo,
 };
+use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 struct RawObjectEntry {
@@ -193,7 +193,7 @@ fn format_utc(ts: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::dab::spi::model::MultimediaKind;
+    use dablib::dab::spi::model::MultimediaKind;
 
     #[test]
     fn writes_logos_and_raw_objects() {

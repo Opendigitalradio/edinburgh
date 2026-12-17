@@ -65,7 +65,7 @@ have been received during initial acquisition.
 
 The receiver collects C/N=1 subchannel configurations separately, ignores
 other-ensemble configuration, and switches at the announced occurrence CIF.
-As in `shared/src/dab/ensemble.rs`, it requires at least eight CIFs (192 ms,
+As in `dablib/src/dab/ensemble.rs`, it requires at least eight CIFs (192 ms,
 two transmission frames) of next-configuration collection. This is a minimum
 collection period, not an explicit completeness check. Current entries expire
 after more than 83 CIFs without an announcement; a sweep every 40 CIFs makes

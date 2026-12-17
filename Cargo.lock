@@ -693,6 +693,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dablib"
+version = "0.0.1"
+dependencies = [
+ "base64",
+ "derive_more",
+ "futures",
+ "log",
+ "md5",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -826,6 +842,7 @@ dependencies = [
  "clap",
  "clap-num",
  "cpal",
+ "dablib",
  "derive_more",
  "faad2",
  "futures",
@@ -836,7 +853,6 @@ dependencies = [
  "rodio",
  "serde",
  "serde_json",
- "shared",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -849,12 +865,12 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "dablib",
  "futures",
  "regex",
  "serde",
  "serde_json",
  "serde_yaml",
- "shared",
  "tokio",
  "tower-http",
  "tracing",
@@ -867,9 +883,9 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "clap",
+ "dablib",
  "dashmap",
  "futures-util",
- "shared",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -881,8 +897,8 @@ dependencies = [
 name = "edinburgh-pyo3"
 version = "0.0.1"
 dependencies = [
+ "dablib",
  "pyo3",
- "shared",
  "tokio",
 ]
 
@@ -892,12 +908,12 @@ version = "0.0.1"
 dependencies = [
  "console_error_panic_hook",
  "console_log",
+ "dablib",
  "derivative",
  "futures",
  "log",
  "serde",
  "serde-wasm-bindgen",
- "shared",
  "thiserror 2.0.18",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -2810,22 +2826,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
-]
-
-[[package]]
-name = "shared"
-version = "0.0.1"
-dependencies = [
- "base64",
- "derive_more",
- "futures",
- "log",
- "md5",
- "once_cell",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
 ]
 
 [[package]]

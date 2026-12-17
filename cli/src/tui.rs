@@ -4,11 +4,11 @@ pub mod sls;
 mod term_guard;
 use term_guard::TermGuard;
 
+use dablib::dab::mot::MotImage;
+use dablib::dab::pad::dl::DlObject;
+use dablib::dab::spi::SpiCarouselStatus;
+use dablib::dab::{DabStats, Ensemble, Subchannel, Transport};
 use humansize::{format_size, DECIMAL};
-use shared::dab::mot::MotImage;
-use shared::dab::pad::dl::DlObject;
-use shared::dab::spi::SpiCarouselStatus;
-use shared::dab::{DabStats, Ensemble, Subchannel, Transport};
 use std::{io, time::Duration};
 
 use derive_more::Debug;

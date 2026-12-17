@@ -9,13 +9,13 @@ use wasm_bindgen::JsValue;
 use futures::lock::Mutex;
 use futures::StreamExt;
 
+use dablib::dab::bus::{init_event_bus, DabEvent};
+use dablib::dab::spi::binary::Document;
+use dablib::dab::spi::model::{ProgrammeInformation, ServiceInformation};
+use dablib::dab::spi::SpiRawObject;
+use dablib::dab::DabSource;
+use dablib::utils;
 use serde::Serialize;
-use shared::dab::bus::{init_event_bus, DabEvent};
-use shared::dab::spi::binary::Document;
-use shared::dab::spi::model::{ProgrammeInformation, ServiceInformation};
-use shared::dab::spi::SpiRawObject;
-use shared::dab::DabSource;
-use shared::utils;
 
 /// decode a binary SPI object ("7/0" service information, "7/1" programme information)
 #[wasm_bindgen(js_name = decodeSpiObject)]

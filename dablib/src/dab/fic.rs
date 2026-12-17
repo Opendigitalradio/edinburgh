@@ -894,6 +894,12 @@ impl FicDecoder {
 
             offset += 1;
 
+            // FIGs do not continue in the next FIB
+            if offset + fig_length > 30 {
+                log::warn!("FicDecoder: Discarding FIG exceeding the FIB");
+                break;
+            }
+
             // primary type: 0 / 1
             match fig_type {
                 0 => {
@@ -1041,6 +1047,21 @@ mod tests {
 
         fib[3] ^= 0x01;
         assert!(FicDecoder::decode_fib(&fib).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ignores_fig_exceeding_the_fib() {
+        // FIG 0/0, then a FIG 1 header announcing 31 bytes at the end of the FIB
+        let mut fib = vec![0xFF; 32];
+        fib[..6].copy_from_slice(&hex("05004fff0300"));
+        fib[6..29].copy_from_slice(&[[0x16].as_slice(), &[0; 22]].concat());
+        fib[29] = 0x3F;
+        let crc = utils::calc_crc16_ccitt(&fib[..30]);
+        fib[30..].copy_from_slice(&crc.to_be_bytes());
+        assert!(matches!(
+            FicDecoder::decode_fib(&fib).unwrap()[0],
+            Fig::F0_0(_)
+        ));
     }
 
     #[test]

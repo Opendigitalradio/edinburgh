@@ -1,7 +1,7 @@
-use shared::dab::datagroup::MscDataGroup;
-use shared::dab::packet::PacketDecoder;
-use shared::dab::spi::model::{Bearer, MultimediaKind};
-use shared::dab::spi::{SpiDecoder, SpiEvent};
+use dablib::dab::datagroup::MscDataGroup;
+use dablib::dab::packet::PacketDecoder;
+use dablib::dab::spi::model::{Bearer, MultimediaKind};
+use dablib::dab::spi::{SpiDecoder, SpiEvent};
 
 fn decode(fixture: &str) -> (Vec<SpiEvent>, PacketDecoder) {
     let path = format!(
@@ -30,6 +30,19 @@ fn decodes_service_information_from_live_carousel() {
     let (events, packets) = decode("carousel-dir-si.bin");
     assert_eq!(packets.stats.crc_errors, 0);
     assert_eq!(packets.stats.data_groups, 2);
+
+    let directory = events.iter().find_map(|e| match e {
+        SpiEvent::Directory(d) => Some(d),
+        _ => None,
+    });
+    let entries = &directory.expect("directory").entries;
+    assert_eq!(entries.len(), 61);
+    // announced, whether received or not
+    assert!(entries.iter().all(|e| e.size > 0));
+    assert_eq!(
+        entries.iter().filter(|e| e.content_type == "7/0").count(),
+        1
+    );
 
     let si = events
         .iter()

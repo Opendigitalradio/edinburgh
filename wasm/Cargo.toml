@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["console_error_panic_hook"]
 
 [dependencies]
-shared = { path = "../shared" }
+dablib = { path = "../dablib" }
 wasm-bindgen = { version = "0.2.84", features = ["serde"] }
 wasm-bindgen-futures = "0.4.50"
 web-sys = { version = "0.3", features = ["console", "WebSocket", "MessageEvent", "BinaryType", "CustomEvent", "CustomEventInit", "EventTarget"] }

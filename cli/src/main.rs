@@ -16,9 +16,9 @@ use tokio::sync::RwLock;
 use clap::Parser;
 use clap_num::maybe_hex;
 
-use shared::dab::bus::{init_event_bus, DabEvent};
-use shared::dab::{DabSource, Ensemble};
-use shared::edi_frame_extractor::EdiFrameExtractor;
+use dablib::dab::bus::{init_event_bus, DabEvent};
+use dablib::dab::{DabSource, Ensemble};
+use dablib::edi_frame_extractor::EdiFrameExtractor;
 
 use audio::{AudioDecoder, AudioEvent};
 use spi::dump::SpiDump;
@@ -431,7 +431,7 @@ impl DabEventHandler {
                         logo.data.len()
                     );
                 }
-                DabEvent::SpiRawObjectReceived(_) => {}
+                DabEvent::SpiDirectoryReceived(_) | DabEvent::SpiRawObjectReceived(_) => {}
                 DabEvent::SpiCarouselStatusUpdated(s) => {
                     tracing::debug!(
                         "[{:2}] SPI carousel {}/{} objects - {} invalid",

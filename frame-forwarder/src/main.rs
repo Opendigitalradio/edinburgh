@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use clap::Parser;
+use dablib::edi_frame_extractor::EdiFrameExtractor;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
-use shared::edi_frame_extractor::EdiFrameExtractor;
 use std::io;
 use std::sync::Arc;
 use tokio::io::Interest;

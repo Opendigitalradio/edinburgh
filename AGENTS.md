@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 EDInburgh is a Rust workspace with multiple deliverables:
-- `shared/`: core DAB+/EDI parsing and domain logic.
+- `dablib/`: core DAB+/EDI parsing and domain logic.
 - `cli/`, `frame-forwarder/`, `ensemble-directory/`: runnable Rust binaries.
 - `wasm/`: WebAssembly wrapper used by the browser UI.
 - `web-ui/`: Vue 3 + TypeScript frontend (Vite).

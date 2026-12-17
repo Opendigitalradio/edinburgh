@@ -196,6 +196,8 @@ pub struct AacpExctractor {
     audio_format: Option<AudioFormat>,
     // format bits of the superframe header the audio format was detected from
     format_header: u8,
+    // the current superframes have no usable format: logged once, not for each of them
+    format_failed: bool,
     au_frames: Vec<Vec<u8>>,
     pad_decoder: PadDecoder,
     pad_stats: PadStats,
@@ -216,6 +218,7 @@ impl AacpExctractor {
             au_start: vec![0; 7],
             audio_format: None,
             format_header: 0,
+            format_failed: false,
             au_frames: Vec::new(),
             pad_decoder: PadDecoder::new(scid),
             pad_stats: PadStats::new(scid),
@@ -376,11 +379,23 @@ impl AacpExctractor {
                 if self.audio_format.is_some() {
                     log::info!("AD: audio format changed - SCID: {} - {}", self.scid, af);
                 }
+                if self.format_failed {
+                    log::info!(
+                        "AD: audio format readable again - SCID: {} - {}",
+                        self.scid,
+                        af
+                    );
+                }
+                self.format_failed = false;
                 self.audio_format = Some(af);
                 self.format_header = header;
             }
             Err(err) => {
-                log::warn!("Format error - SCID: {} - {:?}", self.scid, err);
+                // we use debug here, it is not necessarily an error, just indicates the format could not be parsed
+                if !self.format_failed {
+                    log::debug!("Format error - SCID: {} - {:?}", self.scid, err);
+                }
+                self.format_failed = true;
                 self.audio_format = None;
             }
         }
@@ -562,5 +577,24 @@ mod tests {
         let af = r.audio_format.unwrap();
         assert_eq!((af.codec.as_str(), af.au_count), ("HE-AAC-v2", 3));
         assert_eq!(r.frames.len(), 3);
+    }
+
+    #[test]
+    fn recovers_from_superframes_without_a_format() {
+        let mut ex = AacpExctractor::new(1);
+
+        // AU start values are 0: nothing usable, also not on the following superframes
+        let mut empty = vec![0u8; 5 * 72];
+        empty[2] = 0x40;
+        let crc = calc_crc_fire_code(&empty[2..11]);
+        empty[0..2].copy_from_slice(&crc.to_be_bytes());
+        for _ in 0..3 {
+            feed(&mut ex, &empty);
+            assert!(ex.format_failed && ex.audio_format.is_none());
+        }
+
+        let r = feed(&mut ex, &superframe(72, 0x40, 6, 11)).unwrap();
+        assert_eq!(r.audio_format.unwrap().codec, "AAC-LC");
+        assert!(!ex.format_failed);
     }
 }

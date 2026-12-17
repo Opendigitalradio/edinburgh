@@ -1,6 +1,6 @@
 # EDInburgh WASM Module
 
-WASM build of the shared [EDI library](../shared).
+WASM build of [dablib](../dablib), the core library.
 
 Used by the [Web UI](../web-ui/) to process EDI in the browser.
 

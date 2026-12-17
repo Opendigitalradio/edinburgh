@@ -5,8 +5,8 @@ use super::mot::{MotHeader, MotImage, MotProgress};
 use super::msc::{AacpResult, PadStats};
 use super::pad::dl::DlObject;
 use super::spi::{
-    SpiCarouselStatus, SpiEvent, SpiProgrammeInformation, SpiRawObject, SpiServiceInformation,
-    SpiServiceLogo,
+    SpiCarouselStatus, SpiDirectory, SpiEvent, SpiProgrammeInformation, SpiRawObject,
+    SpiServiceInformation, SpiServiceLogo,
 };
 use super::DabStats;
 
@@ -22,6 +22,7 @@ pub enum DabEvent {
     MotProgress(MotProgress),
     MotImageReceived(MotImage),
     //
+    SpiDirectoryReceived(SpiDirectory),
     SpiServiceInformationReceived(SpiServiceInformation),
     SpiProgrammeInformationReceived(SpiProgrammeInformation),
     SpiServiceLogoReceived(SpiServiceLogo),
@@ -34,6 +35,7 @@ pub enum DabEvent {
 impl From<SpiEvent> for DabEvent {
     fn from(event: SpiEvent) -> Self {
         match event {
+            SpiEvent::Directory(e) => DabEvent::SpiDirectoryReceived(e),
             SpiEvent::ServiceInformation(e) => DabEvent::SpiServiceInformationReceived(e),
             SpiEvent::ProgrammeInformation(e) => DabEvent::SpiProgrammeInformationReceived(e),
             SpiEvent::ServiceLogo(e) => DabEvent::SpiServiceLogoReceived(e),

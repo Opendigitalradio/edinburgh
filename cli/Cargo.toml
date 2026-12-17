@@ -9,7 +9,7 @@ default = []
 jack = ["cpal/jack"]
 
 [dependencies]
-shared = { path = "../shared" }
+dablib = { path = "../dablib" }
 clap = { version = "4.5.32", features = ["derive"] }
 clap-num = "1.2.0"
 derive_more = { version = "2.0.1", features = ["debug"] }

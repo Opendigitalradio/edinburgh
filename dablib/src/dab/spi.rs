@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use super::datagroup::MscDataGroup;
 use super::mot::carousel::{CarouselEvent, CarouselObject, MotCarousel};
-use super::mot::param;
+use super::mot::{param, MotHeaderInfo};
 use binary::Document;
 use model::{Bearer, MultimediaKind, ProgrammeInformation, ServiceInformation};
 
@@ -96,8 +96,27 @@ impl SpiRawObject {
     }
 }
 
+// content of the carousel as announced by its MOT directory, sent once per version
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpiDirectory {
+    pub scid: u8,
+    pub address: u16,
+    pub transport_id: u16,
+    pub entries: Vec<SpiDirectoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpiDirectoryEntry {
+    pub transport_id: u16,
+    pub content_name: Option<String>,
+    // see SpiRawObject
+    pub content_type: String,
+    pub size: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum SpiEvent {
+    Directory(SpiDirectory),
     ServiceInformation(SpiServiceInformation),
     ProgrammeInformation(SpiProgrammeInformation),
     ServiceLogo(SpiServiceLogo),
@@ -159,6 +178,22 @@ impl SpiDecoder {
                     self.invalid.retain(|name| names.contains(name.as_str()));
                     self.logos_emitted
                         .retain(|(_, name, _)| names.contains(name.as_str()));
+
+                    events.push(SpiEvent::Directory(SpiDirectory {
+                        scid: self.scid,
+                        address: self.address,
+                        transport_id: directory.transport_id,
+                        entries: directory
+                            .entries
+                            .iter()
+                            .map(|(transport_id, header)| SpiDirectoryEntry {
+                                transport_id: *transport_id,
+                                content_name: header.content_name.clone(),
+                                content_type: content_type(header),
+                                size: header.body_size,
+                            })
+                            .collect(),
+                    }));
                 }
                 CarouselEvent::Object(object) => self.handle_object(object, &mut events),
             }
@@ -177,7 +212,7 @@ impl SpiDecoder {
             address: self.address,
             transport_id: object.transport_id,
             content_name: header.content_name.clone(),
-            content_type: format!("{}/{}", header.content_type, header.content_subtype),
+            content_type: content_type(header),
             body: object.body.clone(),
         }));
 
@@ -354,6 +389,10 @@ impl SpiDecoder {
             events.push(SpiEvent::CarouselStatus(status));
         }
     }
+}
+
+fn content_type(header: &MotHeaderInfo) -> String {
+    format!("{}/{}", header.content_type, header.content_subtype)
 }
 
 fn sniff_image(data: &[u8]) -> Option<&'static str> {
