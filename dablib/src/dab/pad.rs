@@ -5,6 +5,7 @@ use log;
 
 use super::datagroup::MscDataGroup;
 use super::mot::MotDecoder;
+use crate::utils::calc_crc16_ccitt;
 use dl::DlDecoder;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,6 +140,13 @@ impl DlDataGroup {
             }
 
             self.init();
+
+            let (content, crc) = complete.split_at(complete.len() - 2);
+            if crc != calc_crc16_ccitt(content).to_be_bytes() {
+                log::warn!("DlDataGroup: CRC mismatch, segment discarded");
+                return None;
+            }
+
             Some(complete)
         } else {
             None
@@ -406,7 +414,11 @@ impl PadDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{DlDataGroup, PadDecoder, PadUsage};
+    use super::{calc_crc16_ccitt, DlDataGroup, PadDecoder, PadUsage};
+
+    fn with_crc(content: &[u8]) -> Vec<u8> {
+        [content, &calc_crc16_ccitt(content).to_be_bytes()].concat()
+    }
 
     // F-PAD: type 00, variable size X-PAD, CI flag
     const FPAD_CI: [u8; 2] = [0x20, 0x02];
@@ -474,12 +486,25 @@ mod tests {
 
         dg.init();
 
+        let segment = with_crc(&[0x41, 0x00, b'P', b'a']);
         let complete = dg
-            .feed(&[0x41, 0x00, b'P', b'a', 0x00, 0x00])
+            .feed(&segment)
             .expect("new DL data group should complete cleanly");
 
-        assert_eq!(complete, vec![0x41, 0x00, b'P', b'a', 0x00, 0x00]);
+        assert_eq!(complete, segment);
         assert!(dg.data.is_empty());
+    }
+
+    #[test]
+    fn discards_dl_segment_with_crc_error() {
+        let mut dg = DlDataGroup::new();
+        let segment = with_crc(&[0x61, 0x00, b'P', b'a']);
+        let mut damaged = segment.clone();
+        damaged[3] ^= 0x01;
+
+        assert!(dg.feed(&damaged).is_none());
+        // the next one is not affected
+        assert_eq!(dg.feed(&segment), Some(segment));
     }
 
     #[test]
@@ -487,14 +512,14 @@ mod tests {
         let mut dg = DlDataGroup::new();
 
         let one_tag = dg
-            .feed(&[0x12, 0x00, 0x00, 0x04, 0x00, 0x02, 0xAA, 0xBB])
+            .feed(&with_crc(&[0x12, 0x00, 0x00, 0x04, 0x00, 0x02]))
             .expect("one-tag DL+ command should complete at 8 bytes");
         assert_eq!(one_tag.len(), 8);
 
+        let mut padded = with_crc(&[0x12, 0x00, 0x01, 0x04, 0x00, 0x02, 0x01, 0x03, 0x04]);
+        padded.push(0x00);
         let two_tags = dg
-            .feed(&[
-                0x12, 0x00, 0x01, 0x04, 0x00, 0x02, 0x01, 0x03, 0x04, 0xAA, 0xBB, 0x00,
-            ])
+            .feed(&padded)
             .expect("two-tag DL+ command should complete with trailing padding dropped");
         assert_eq!(two_tags.len(), 11);
     }

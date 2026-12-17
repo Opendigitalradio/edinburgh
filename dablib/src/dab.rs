@@ -14,6 +14,7 @@ mod utils;
 use datagroup::MscDataGroup;
 use derive_more::Debug;
 pub use ensemble::{Ensemble, PacketInfo, ProgrammeType, ServiceComponent, Subchannel, Transport};
+pub use frame::EdiTimestamp;
 use frame::{DetiTag, Frame, Tag};
 use log;
 use msc::{AacpExctractor, FeedResult};
@@ -93,6 +94,8 @@ pub struct DabStats {
     pub fibs: u64,
     /// FIBs discarded because of a CRC mismatch
     pub fib_errors: u64,
+    /// timestamp of the latest frame
+    pub timestamp: Option<EdiTimestamp>,
 }
 
 impl Default for DabStats {
@@ -109,21 +112,22 @@ impl DabStats {
             rx_frames: 0,
             fibs: 0,
             fib_errors: 0,
+            timestamp: None,
         }
     }
-    pub fn feed(&mut self, data: &[u8]) {
+    fn feed(&mut self, data: &[u8], deti: Option<&DetiTag>) {
         let bytes = data.len();
 
         self.rx_bytes += bytes as u64;
         self.rx_frames += 1;
 
-        emit_event(DabEvent::DabStatsUpdated(self.clone()));
-    }
+        self.timestamp = deti.and_then(|tag| tag.timestamp);
+        if let Some(tag) = deti {
+            self.fibs += tag.fibs as u64;
+            self.fib_errors += tag.fib_errors as u64;
+        }
 
-    // count the FIBs of a frame - reported with the event of the next frame
-    fn feed_fic(&mut self, tag: &DetiTag) {
-        self.fibs += tag.fibs as u64;
-        self.fib_errors += tag.fib_errors as u64;
+        emit_event(DabEvent::DabStatsUpdated(self.clone()));
     }
 }
 
@@ -161,14 +165,21 @@ impl DabSource {
     }
 
     pub async fn feed(&mut self, data: &[u8]) {
-        self.stats.feed(data);
+        let frame = Frame::from_bytes(data);
 
-        match Frame::from_bytes(data) {
+        let deti = frame.as_ref().ok().and_then(|frame| {
+            frame.tags.iter().find_map(|tag| match tag {
+                Tag::Deti(tag) => Some(tag),
+                _ => None,
+            })
+        });
+        self.stats.feed(data, deti);
+
+        match frame {
             Ok(frame) => {
                 for tag in &frame.tags {
                     match tag {
                         Tag::Deti(tag) => {
-                            self.stats.feed_fic(tag);
                             if self.ensemble.feed(tag).await {
                                 if self.ensemble.take_replaced() {
                                     // decoders (PAD, MOT, SPI, audio format) of the old ensemble

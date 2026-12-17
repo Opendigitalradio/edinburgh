@@ -819,7 +819,7 @@ mod tests {
         let fic = FicDecoder::from_bytes(&fib).unwrap();
         let tag = DetiTag {
             cif_count,
-            atstf: vec![],
+            timestamp: None,
             figs: fic.figs,
             fibs: fic.fibs,
             fib_errors: fic.fib_errors,

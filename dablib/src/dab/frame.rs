@@ -140,13 +140,52 @@ pub struct PtrTag();
 #[derive(Debug, Serialize)]
 pub struct DmyTag();
 
+/// Absolute timestamp (ATST) of a frame: when it is to be transmitted
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EdiTimestamp {
+    /// offset between UTC and `seconds`, in seconds
+    pub utco: u8,
+    /// SI seconds since 2000-01-01 T 00:00:00 UTC
+    pub seconds: u32,
+    /// offset to the full second in units of 1 / 16 384 000 s, 0xFFFFFF if there is none
+    pub tsta: u32,
+}
+
+impl EdiTimestamp {
+    const UNIX_2000: i64 = 946_684_800;
+    const TSTA_NULL: u32 = 0xFF_FFFF;
+    const TSTA_PER_MS: u32 = 16_384;
+
+    fn from_bytes(data: &[u8; 8]) -> Self {
+        Self {
+            utco: data[0],
+            seconds: u32::from_be_bytes([data[1], data[2], data[3], data[4]]),
+            tsta: u32::from_be_bytes([0, data[5], data[6], data[7]]),
+        }
+    }
+
+    /// offset to the full second in microseconds, the only information in a relative timestamp
+    pub fn offset_us(&self) -> Option<i64> {
+        (self.tsta != Self::TSTA_NULL).then(|| self.tsta as i64 * 1000 / Self::TSTA_PER_MS as i64)
+    }
+
+    /// Unix time in microseconds, None for a relative timestamp (UTCO and seconds are 0)
+    pub fn unix_us(&self) -> Option<i64> {
+        if self.utco == 0 && self.seconds == 0 {
+            return None;
+        }
+        let seconds = Self::UNIX_2000 + self.seconds as i64 - self.utco as i64;
+        Some(seconds * 1_000_000 + self.offset_us()?)
+    }
+}
+
 // tags we care about
 #[derive(Debug, Serialize)]
 pub struct DetiTag {
     // DAB ETI(LI) Management
     /// CIF count (modulo 5 000) of the ETI frame - DLFC from FCTH / FCT
     pub cif_count: u16,
-    pub atstf: Vec<u8>,
+    pub timestamp: Option<EdiTimestamp>,
     pub figs: Vec<Fig>,
     /// number of FIBs in the FIC, and how many of them were discarded (CRC mismatch)
     pub fibs: usize,
@@ -195,10 +234,14 @@ impl DetiTag {
         //     has_rfudf
         // );
 
-        // just dummy values for now
-        let atstf = vec![];
+        let timestamp = value
+            .get(6..14)
+            .filter(|_| has_atstf)
+            .and_then(|v| v.try_into().ok())
+            .map(EdiTimestamp::from_bytes);
+
         let mut fic = Fic::default();
-        let rfudf = vec![];
+        let rfudf = vec![]; // not decoded
 
         if has_ficf {
             let fic_start = 2 + 4 + if has_atstf { 8 } else { 0 };
@@ -214,7 +257,7 @@ impl DetiTag {
 
         Ok(Self {
             cif_count,
-            atstf,
+            timestamp,
             figs: fic.figs,
             fibs: fic.fibs,
             fib_errors: fic.fib_errors,
@@ -256,3 +299,46 @@ pub struct FpttTag {}
 
 #[derive(Debug, Serialize)]
 pub struct FsidTag {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // deti tag without FIC
+    fn timestamp(atst: Option<[u8; 8]>) -> Option<EdiTimestamp> {
+        let mut value = vec![if atst.is_some() { 0x80 } else { 0 }, 0, 0xFF, 0x40, 0, 0];
+        value.extend(atst.into_iter().flatten());
+        let mut data = b"deti".to_vec();
+        data.extend((value.len() as u32 * 8).to_be_bytes());
+        data.extend(value);
+        DetiTag::from_bytes(&data).unwrap().timestamp
+    }
+
+    fn atst(utco: u8, seconds: u32, tsta: u32) -> Option<[u8; 8]> {
+        let [s0, s1, s2, s3] = seconds.to_be_bytes();
+        let [_, t0, t1, t2] = tsta.to_be_bytes();
+        Some([utco, s0, s1, s2, s3, t0, t1, t2])
+    }
+
+    #[test]
+    fn decodes_absolute_timestamp() {
+        // captured at 2026-12-17 T 12:20:34.6 UTC, in the burst of older frames after connecting
+        let t = timestamp(atst(5, 850_825_238, 1_703_936)).unwrap();
+        assert_eq!(t.offset_us(), Some(104_000));
+        assert_eq!(t.unix_us(), Some(1_797_510_033_104_000));
+    }
+
+    #[test]
+    fn relative_timestamp_has_no_absolute_time() {
+        let t = timestamp(atst(0, 0, 1_048_576)).unwrap();
+        assert_eq!(t.offset_us(), Some(64_000));
+        assert_eq!(t.unix_us(), None);
+    }
+
+    #[test]
+    fn ignores_missing_and_null_timestamps() {
+        assert_eq!(timestamp(None), None);
+        let t = timestamp(atst(5, 850_825_238, 0xFF_FFFF)).unwrap();
+        assert_eq!((t.offset_us(), t.unix_us()), (None, None));
+    }
+}
