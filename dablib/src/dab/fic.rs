@@ -3,6 +3,7 @@ use crate::utils;
 use serde::Serialize;
 use thiserror::Error;
 
+use super::ews::{EwsPhase, EwsStage, LocationCode};
 use super::fic_stats::CarriedFig;
 use super::tables;
 
@@ -814,6 +815,92 @@ impl Fig0_19 {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct Fig0_15 {
+    base: Fig0,
+    pub signal: EwsSignal,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub enum EwsSignal {
+    /// the ensemble takes part in EWS, there are no alerts
+    Heartbeat,
+    /// sustain or end phase of the alert in this ensemble
+    Tuned { phase: EwsPhase, subchid: u8 },
+    /// trigger or pre-trigger phase
+    Alert {
+        /// carried in another ensemble
+        ensemble_id: Option<u16>,
+        subchid: Option<u8>,
+        /// pre-trigger phase: when the trigger phase starts
+        start_second: Option<u8>,
+        stage: EwsStage,
+        incident: u8,
+        /// location codes, and the number of FIGs following with more. None if invalid.
+        area: Option<(Vec<LocationCode>, u8)>,
+    },
+}
+
+impl Fig0_15 {
+    // FIG 0/15 - EWS information (SI)
+    pub fn from_bytes(base: Fig0, data: &[u8]) -> Result<Self, FigError> {
+        let invalid = FigError::InvalidSize { l: data.len() };
+
+        let (ensemble_id, subchid, start_second, rest) = match *data {
+            [] => {
+                let signal = EwsSignal::Heartbeat;
+                return Ok(Self { base, signal });
+            }
+            [hi, lo, ref rest @ ..] if base.oe => {
+                (Some(u16::from_be_bytes([hi, lo])), None, None, rest)
+            }
+            [id, ref rest @ ..] if !base.oe => {
+                let subchid = id & 0x3F;
+                match (EwsPhase::from(id >> 6), rest) {
+                    (EwsPhase::PreTrigger, [second, rest @ ..]) => {
+                        // 63: second 0, with the shortest trigger phase
+                        let second = Some(second & 0x3F).filter(|s| *s != 63).unwrap_or(0);
+                        (None, Some(subchid), Some(second), rest)
+                    }
+                    (EwsPhase::PreTrigger, []) => return Err(invalid),
+                    (EwsPhase::Trigger, rest) => (None, Some(subchid), None, rest),
+                    (phase, _) => {
+                        let signal = EwsSignal::Tuned { phase, subchid };
+                        return Ok(Self { base, signal });
+                    }
+                }
+            }
+            _ => return Err(invalid),
+        };
+        let [status, codes @ ..] = rest else {
+            return Err(invalid);
+        };
+
+        let area = LocationCode::parse_all(codes);
+        if area.is_none() {
+            log::warn!("FIG0/15: invalid location codes: {codes:02X?}");
+        }
+
+        Ok(Self {
+            base,
+            signal: EwsSignal::Alert {
+                ensemble_id,
+                subchid,
+                start_second,
+                stage: EwsStage::from(status >> 4),
+                incident: status & 0x0F,
+                area,
+            },
+        })
+    }
+
+    /// C/N flag: 0 for the first FIG of an alert. In the sustain and end phase: 0 if there are
+    /// also alerts in other ensembles.
+    pub fn is_first(&self) -> bool {
+        !self.base.cn
+    }
+}
+
 // FIG 1s
 #[derive(Debug, Serialize)]
 pub struct Fig1_0 {
@@ -952,6 +1039,7 @@ pub enum Fig {
     F0_9(Fig0_9),
     F0_10(Fig0_10),
     F0_13(Fig0_13),
+    F0_15(Fig0_15),
     F0_17(Fig0_17),
     F0_18(Fig0_18),
     F0_19(Fig0_19),
@@ -1079,7 +1167,7 @@ impl FicDecoder {
         Ok(fib)
     }
 
-    fn decode_fig0(data: &[u8]) -> Result<Fig, FigError> {
+    pub(super) fn decode_fig0(data: &[u8]) -> Result<Fig, FigError> {
         if data.is_empty() {
             return Err(FigError::NoData);
         }
@@ -1105,6 +1193,7 @@ impl FicDecoder {
             9 => Ok(Fig::F0_9(Fig0_9::from_bytes(base, &data[1..])?)),
             10 => Ok(Fig::F0_10(Fig0_10::from_bytes(base, &data[1..])?)),
             13 => Ok(Fig::F0_13(Fig0_13::from_bytes(base, &data[1..])?)),
+            15 => Ok(Fig::F0_15(Fig0_15::from_bytes(base, &data[1..])?)),
             17 => Ok(Fig::F0_17(Fig0_17::from_bytes(base, &data[1..])?)),
             18 => Ok(Fig::F0_18(Fig0_18::from_bytes(base, &data[1..])?)),
             19 => Ok(Fig::F0_19(Fig0_19::from_bytes(base, &data[1..])?)),

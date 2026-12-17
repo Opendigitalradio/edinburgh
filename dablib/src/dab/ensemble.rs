@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::fmt;
 
 use super::bus::{emit_event, DabEvent};
+use super::ews::Ews;
 use super::fic::{AnnouncementSwitching, Fig, Fig0_0};
 use super::frame::DetiTag;
 use super::msc::AudioFormat;
@@ -184,6 +185,8 @@ pub struct Ensemble {
     pub services: Vec<Service>,
     pub subchannels: Vec<Subchannel>,
     pub announcements: Vec<Announcement>,
+    /// None: does not take part in the emergency warning system
+    pub ews: Option<Ews>,
     pub complete: bool,
     // FIG 0/3 by SCId - needed to place packet mode components announced in FIG 0/2
     #[serde(skip)]
@@ -234,6 +237,7 @@ impl Ensemble {
             services: Vec::new(),
             subchannels: Vec::new(),
             announcements: Vec::new(),
+            ews: None,
             complete: false,
             packet_components: Vec::new(),
             frame: 0,
@@ -512,6 +516,13 @@ impl Ensemble {
                     updated |= self.switch_announcement(entry, frame);
                 }
             }
+            Fig::F0_15(fig) => {
+                updated |= self.ews.is_none();
+                updated |= self
+                    .ews
+                    .get_or_insert_with(|| Ews::new(frame))
+                    .apply(fig, frame);
+            }
             Fig::F1_0(fig) => {
                 updated |= self.label.replace(fig.label.clone()) != Some(fig.label.clone());
                 updated |= self.short_label.replace(fig.short_label.clone())
@@ -757,6 +768,14 @@ impl Ensemble {
             log::warn!("Ensemble: {removed_announcements} announcements without signalled end");
         }
 
+        let mut ews_changed = false;
+        if self.ews.as_ref().is_some_and(|e| e.is_expired(frame)) {
+            self.ews = None;
+            ews_changed = true;
+        } else if let Some(ews) = &mut self.ews {
+            ews_changed = ews.remove_expired(frame);
+        }
+
         self.subchannels.retain(|sc| sc.last_seen >= oldest);
         self.packet_components.retain(|p| p.last_seen >= oldest);
         for service in &mut self.services {
@@ -781,7 +800,7 @@ impl Ensemble {
             );
         }
 
-        removed_subchannels + removed_components + removed_announcements > 0
+        ews_changed || removed_subchannels + removed_components + removed_announcements > 0
     }
 
     fn components(&self) -> impl Iterator<Item = &ServiceComponent> {
@@ -913,6 +932,7 @@ impl Ensemble {
         self.services.clear();
         self.subchannels.clear();
         self.announcements.clear();
+        self.ews = None;
         self.packet_components.clear();
         self.complete = false;
         self.change = None;
@@ -1067,6 +1087,27 @@ mod tests {
             .iter()
             .map(|a| e.interrupted_services(a).iter().map(|s| s.sid).collect())
             .collect()
+    }
+
+    #[test]
+    fn takes_part_in_ews_as_long_as_it_is_signalled() {
+        let mut e = Ensemble::new();
+        feed(&mut e, fib(0, &["004fff0300"]));
+        assert!(e.ews.is_none());
+
+        feed(&mut e, fib(0, &["af"]));
+        assert!(e.ews.as_ref().unwrap().alerts.is_empty());
+        feed(&mut e, fib(0, &["0f4385"]));
+        assert_eq!(e.ews.as_ref().unwrap().alerts.len(), 1);
+
+        for _ in 0..260 {
+            feed(&mut e, fib(0, &["004fff0300"]));
+        }
+        assert!(e.ews.as_ref().unwrap().alerts.is_empty());
+        for _ in 0..200 {
+            feed(&mut e, fib(0, &["004fff0300"]));
+        }
+        assert!(e.ews.is_none());
     }
 
     #[test]

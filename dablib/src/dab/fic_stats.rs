@@ -98,14 +98,14 @@ fn entries(fig: &Fig) -> Vec<FigEntryId> {
 
 /// Nominal repetition interval in ms: EN 300 401 (6.1, 8.1), TS 103 176 (5.1, table 1).
 ///
-/// None: depends on the situation (announcement switching, EWS), or is a database to be complete
+/// None: depends on the situation (announcement switching), or is a database to be complete
 /// within 2 minutes (0/6, 0/21, 0/24), which can not be told from single FIGs.
 /// FIG 0/8 may be as slow as once per second for components with data applications only, this is
 /// not distinguished.
 fn nominal_ms(kind: u8, ext: u8) -> Option<u32> {
     match (kind, ext) {
         (0, 0..=4 | 7 | 14) => Some(96),
-        (0, 5 | 8 | 9 | 10 | 13 | 17 | 18 | 20 | 25) => Some(1000),
+        (0, 5 | 8 | 9 | 10 | 13 | 15 | 17 | 18 | 20 | 25) => Some(1000),
         (1 | 2, _) => Some(1000),
         _ => None,
     }

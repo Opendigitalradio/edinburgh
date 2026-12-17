@@ -6,6 +6,7 @@ export interface Ensemble {
   services: Service[]
   subchannels: Subchannel[]
   announcements?: Announcement[]
+  ews?: Ews
 }
 
 export interface Subchannel {
@@ -46,6 +47,21 @@ export interface Announcement {
   flags: number
   types: string[]
   subchannel_id: number
+}
+
+// emergency warning system (FIG 0/15), not set if the ensemble does not take part
+export interface Ews {
+  alerts: EwsAlert[]
+}
+
+export interface EwsAlert {
+  ensemble_id?: number // if carried in another ensemble
+  subchannel_id?: number
+  phase: 'pre_trigger' | 'trigger' | 'sustain'
+  start_second?: number
+  stage?: string
+  incident?: number
+  area?: string[] // location codes: unknown if not set, entire ensemble if empty
 }
 
 export interface Service {

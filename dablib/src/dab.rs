@@ -1,6 +1,7 @@
 pub mod bus;
 pub mod datagroup;
 mod ensemble;
+mod ews;
 mod fic;
 pub mod fic_stats;
 mod frame;
@@ -19,6 +20,7 @@ pub use ensemble::{
     Announcement, AnnouncementSupport, Ensemble, PacketInfo, ProgrammeType, ServiceComponent,
     Subchannel, Transport,
 };
+pub use ews::{Ews, EwsAlert, EwsPhase, EwsStage, GeoBounds, LocationCode};
 use fic_stats::FicMonitor;
 pub use frame::EdiTimestamp;
 use frame::{DetiTag, Frame, Tag};
