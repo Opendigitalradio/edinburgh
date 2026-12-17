@@ -1,5 +1,5 @@
 use super::bus::{emit_event, DabEvent};
-use super::pad::PadDecoder;
+use super::pad::{PadDecoder, PadFaults};
 use crate::utils;
 use derive_more::Debug;
 use log::{self};
@@ -159,6 +159,7 @@ pub struct PadStats {
     pub mot: usize,
     pub other: usize,
     pub unused: usize,
+    pub faults: PadFaults,
 }
 
 impl PadStats {
@@ -280,12 +281,18 @@ impl AacpExctractor {
                 // log::debug!("SF sync START - SCID: {}", self.scid);
             }
             self.f_sync += 1;
+            self.pad_decoder.lost();
 
             return Ok(FeedResult::Buffering);
         }
 
         if self.f_sync > 0 {
             self.f_sync = 0;
+        }
+
+        // audio format unknown
+        if self.au_count == 0 {
+            self.pad_decoder.lost();
         }
 
         // bytes of this superframe attributed to audio / PAD - the rest is framing
@@ -297,6 +304,7 @@ impl AacpExctractor {
 
             if end > self.sf_len || end <= start + 2 {
                 log::warn!("AU[{}]: invalid bounds {}..{}", i, start, end);
+                self.pad_decoder.lost();
                 continue;
             }
 
@@ -309,6 +317,7 @@ impl AacpExctractor {
 
             if au_crc_stored != au_crc_calced {
                 log::warn!("AD: AU CRC mismatch!");
+                self.pad_decoder.lost();
                 continue;
             }
 
@@ -329,6 +338,7 @@ impl AacpExctractor {
                     stats.mot += usage.mot;
                     stats.other += usage.other;
                     stats.unused += usage.unused;
+                    stats.faults += usage.faults;
                 }
                 None => self.pad_stats.audio += au_body,
             }

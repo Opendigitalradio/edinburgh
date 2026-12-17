@@ -48,6 +48,15 @@ export interface Service {
   padStats?: PadStats[]
 }
 
+// PAD encoding faults that make a receiver lose data
+export interface PadFaults {
+  length_mismatch: number
+  missing_ci: number
+  missing_dgli: number
+  dl_crc: number
+  mot_crc: number
+}
+
 // usage of a DAB+ sub-channel in bytes over duration_ms (about one per second)
 export interface PadStats {
   scid: number
@@ -60,6 +69,7 @@ export interface PadStats {
   mot: number
   other: number
   unused: number
+  faults: PadFaults
   // reception time (ms since epoch), set in the store
   t: number
 }

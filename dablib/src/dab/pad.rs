@@ -2,6 +2,7 @@ pub mod dl;
 
 use derive_more::Debug;
 use log;
+use serde::Serialize;
 
 use super::datagroup::MscDataGroup;
 use super::mot::MotDecoder;
@@ -69,6 +70,45 @@ impl XPadCI {
     }
 }
 
+/// X-PAD length if "X-PAD Ind" is short
+const SHORT_XPAD_LEN: usize = 4;
+/// X-PAD data group of the data group length indicator: length and CRC
+const DGLI_LEN: usize = 4;
+
+/// Encoding faults that make a receiver lose data if it follows the standards.
+/// Not counted for what follows a reception error.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PadFaults {
+    /// X-PAD fields with another length than announced by the X-PAD indicator or the contents
+    /// indicators, to be discarded (TS 102 563, 5.4.3)
+    pub length_mismatch: u32,
+    /// X-PAD fields without contents indicators, but not as long as the previous one
+    /// (EN 300 401, 7.4.2.2)
+    pub missing_ci: u32,
+    /// MSC data groups started without a data group length indicator (EN 300 401, 7.4.5.1)
+    pub missing_dgli: u32,
+    /// dynamic label segments with a CRC error
+    pub dl_crc: u32,
+    /// MSC data groups and data group length indicators with a CRC error
+    pub mot_crc: u32,
+}
+
+impl PadFaults {
+    pub fn total(&self) -> u32 {
+        self.length_mismatch + self.missing_ci + self.missing_dgli + self.dl_crc + self.mot_crc
+    }
+}
+
+impl std::ops::AddAssign for PadFaults {
+    fn add_assign(&mut self, other: Self) {
+        self.length_mismatch += other.length_mismatch;
+        self.missing_ci += other.missing_ci;
+        self.missing_dgli += other.missing_dgli;
+        self.dl_crc += other.dl_crc;
+        self.mot_crc += other.mot_crc;
+    }
+}
+
 /// how the bytes of one PAD field are used
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PadUsage {
@@ -82,7 +122,11 @@ pub struct PadUsage {
     pub other: usize,
     /// X-PAD bytes not covered by any subfield
     pub unused: usize,
+    pub faults: PadFaults,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PadCrcError;
 
 #[derive(Debug)]
 pub struct DlDataGroup {
@@ -101,9 +145,10 @@ impl DlDataGroup {
         self.size_needed = 2 + 2;
         self.data.clear();
     }
-    pub fn feed(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
+    /// returns the data group when it is complete, or an error if its CRC is wrong
+    pub fn feed(&mut self, payload: &[u8]) -> Result<Option<Vec<u8>>, PadCrcError> {
         if payload.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         self.data.extend_from_slice(payload);
@@ -114,7 +159,7 @@ impl DlDataGroup {
                 0b0001 => 2 + 2,
                 0b0010 => {
                     if self.data.len() < 3 {
-                        return None;
+                        return Ok(None);
                     }
 
                     let num_tags = (self.data[2] & 0x03) as usize + 1;
@@ -144,12 +189,12 @@ impl DlDataGroup {
             let (content, crc) = complete.split_at(complete.len() - 2);
             if crc != calc_crc16_ccitt(content).to_be_bytes() {
                 log::warn!("DlDataGroup: CRC mismatch, segment discarded");
-                return None;
+                return Err(PadCrcError);
             }
 
-            Some(complete)
+            Ok(Some(complete))
         } else {
-            None
+            Ok(None)
         }
     }
 }
@@ -173,13 +218,18 @@ impl MotDataGroup {
     }
 
     fn feed(&mut self, data: &[u8]) -> Option<MscDataGroup> {
+        // none active: padding after the previous one, or joined in the middle
+        if self.size_needed == 0 {
+            return None;
+        }
+
         let remaining = self.size_needed.saturating_sub(self.data.len());
         self.data
             .extend_from_slice(&data[..data.len().min(remaining)]);
 
         if self.data.len() == self.size_needed {
             let dg = MscDataGroup::from_bytes(&self.data);
-            self.data.clear();
+            self.init(0);
             Some(dg)
         } else {
             None
@@ -192,7 +242,11 @@ pub struct PadDecoder {
     #[allow(dead_code)]
     scid: u8,
     last_xpad_ci: Option<XPadCI>,
-    next_dg_size: usize,
+    // length of the previous X-PAD field, None if unknown (start, reception error)
+    last_xpad_len: Option<usize>,
+    // X-PAD data group of the data group length indicator
+    dgli: Vec<u8>,
+    next_dg_size: Option<usize>,
     dl_dg: DlDataGroup,
     mot_dg: MotDataGroup,
     dl_decoder: DlDecoder,
@@ -204,13 +258,26 @@ impl PadDecoder {
         Self {
             scid,
             last_xpad_ci: None,
-            next_dg_size: 0,
+            last_xpad_len: None,
+            dgli: Vec::new(),
+            next_dg_size: None,
             dl_dg: DlDataGroup::new(),
             mot_dg: MotDataGroup::new(),
             dl_decoder: DlDecoder::new(scid),
             mot_decoder: MotDecoder::new(scid),
         }
     }
+
+    /// One or more AUs were lost: what they continued or started can not be completed.
+    pub fn lost(&mut self) {
+        self.last_xpad_ci = None;
+        self.last_xpad_len = None;
+        self.dgli.clear();
+        self.next_dg_size = None;
+        self.dl_dg.init();
+        self.mot_dg.init(0);
+    }
+
     pub fn feed(&mut self, fpad_bytes: &[u8], xpad_bytes: &[u8]) -> PadUsage {
         let mut usage = PadUsage {
             overhead: fpad_bytes.len(),
@@ -236,6 +303,25 @@ impl PadDecoder {
             return usage;
         }
 
+        // compared with the previous AU that has an X-PAD field, others may be in between
+        let prev_xpad_len = if xpad.is_empty() {
+            self.last_xpad_len
+        } else {
+            self.last_xpad_len.replace(xpad.len())
+        };
+
+        let length_valid = match xpad_ind {
+            0b00 => xpad.is_empty(),
+            0b01 => xpad.len() == SHORT_XPAD_LEN,
+            _ => true,
+        };
+        if !length_valid {
+            usage.faults.length_mismatch += 1;
+        }
+        if xpad_ind == 0b10 && !ci_flag && prev_xpad_len.is_some_and(|len| len != xpad.len()) {
+            usage.faults.missing_ci += 1;
+        }
+
         let (ci_list, ci_header_len) = if ci_flag {
             Self::build_ci_list(&xpad, fpad_bytes)
         } else if xpad_ind == 0b01 || xpad_ind == 0b10 {
@@ -255,6 +341,8 @@ impl PadDecoder {
                 }
             }
         } else {
+            // no X-PAD: the data group may be continued in a later AU
+            self.last_xpad_ci = prev_xpad_ci;
             usage.unused += xpad.len();
             return usage;
         };
@@ -271,8 +359,10 @@ impl PadDecoder {
         let payload_len: usize = ci_list.iter().map(|ci| ci.len).sum();
         let announced_len = ci_header_len + payload_len;
 
-        // the subfields may be shorter than the X-PAD field (the rest is unused),
-        // but they can not be longer
+        // both are faults, but subfields shorter than the X-PAD field can still be decoded
+        if announced_len != xpad.len() && length_valid {
+            usage.faults.length_mismatch += 1;
+        }
         if announced_len > xpad.len() {
             log::warn!(
                 "PadDecoder: Announced X-PAD length exceeds X-PAD field ({} > {}) — discarding",
@@ -290,7 +380,13 @@ impl PadDecoder {
         let mut ci_kind_continued: Option<i8> = None;
 
         for ci in ci_list.iter() {
-            self.process_ci(false, ci, &xpad[offset..offset + ci.len]);
+            self.process_ci(
+                !ci_flag,
+                ci,
+                &xpad[offset..offset + ci.len],
+                prev_xpad_len.is_some(),
+                &mut usage.faults,
+            );
             offset += ci.len;
 
             match ci.kind {
@@ -364,12 +460,35 @@ impl PadDecoder {
         (ci_list, ci_header_len)
     }
 
-    fn process_ci(&mut self, is_continuation: bool, ci: &XPadCI, payload: &[u8]) {
+    // `synced`: the previous X-PAD field was received
+    fn process_ci(
+        &mut self,
+        is_continuation: bool,
+        ci: &XPadCI,
+        payload: &[u8],
+        synced: bool,
+        faults: &mut PadFaults,
+    ) {
         match ci.kind {
             1 => {
                 // DGLI - Data Group Length Indicator
-                let dg_size = ((payload[0] & 0x3F) as u16) << 8 | payload[1] as u16;
-                self.next_dg_size = dg_size as usize;
+                // in short X-PAD it takes two fields
+                if !is_continuation {
+                    self.dgli.clear();
+                    self.next_dg_size = None;
+                } else if self.dgli.is_empty() || self.dgli.len() >= DGLI_LEN {
+                    return;
+                }
+                self.dgli.extend_from_slice(payload);
+
+                if let Some(&[l0, l1, c0, c1]) = self.dgli.first_chunk::<DGLI_LEN>() {
+                    if calc_crc16_ccitt(&[l0, l1]) == u16::from_be_bytes([c0, c1]) {
+                        self.next_dg_size = Some(u16::from_be_bytes([l0 & 0x3F, l1]) as usize);
+                    } else {
+                        log::debug!("PadDecoder: data group length indicator with CRC error");
+                        faults.mot_crc += 1;
+                    }
+                }
             }
             2 | 3 => {
                 let is_start = ci.kind == 2 && !is_continuation;
@@ -381,19 +500,29 @@ impl PadDecoder {
                     return;
                 }
 
-                if let Some(data) = self.dl_dg.feed(payload) {
-                    self.dl_decoder.feed(&data);
+                match self.dl_dg.feed(payload) {
+                    Ok(Some(data)) => {
+                        self.dl_decoder.feed(&data);
+                    }
+                    Ok(None) => {}
+                    Err(PadCrcError) => faults.dl_crc += 1,
                 }
             }
             12 | 13 => {
                 let is_start = ci.kind == 12 && !is_continuation;
                 if is_start {
                     // MOT start. initialize DG
-                    self.mot_dg.init(self.next_dg_size);
-                    self.next_dg_size = 0;
+                    if self.dgli.is_empty() && synced {
+                        faults.missing_dgli += 1;
+                    }
+                    self.dgli.clear();
+                    self.mot_dg.init(self.next_dg_size.take().unwrap_or(0));
                 }
 
                 if let Some(dg) = self.mot_dg.feed(payload) {
+                    if !dg.is_valid {
+                        faults.mot_crc += 1;
+                    }
                     self.mot_decoder.feed(&dg);
                 }
             }
@@ -414,7 +543,7 @@ impl PadDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{calc_crc16_ccitt, DlDataGroup, PadDecoder, PadUsage};
+    use super::{calc_crc16_ccitt, DlDataGroup, PadCrcError, PadDecoder, PadFaults, PadUsage};
 
     fn with_crc(content: &[u8]) -> Vec<u8> {
         [content, &calc_crc16_ccitt(content).to_be_bytes()].concat()
@@ -442,6 +571,10 @@ mod tests {
                 overhead: 4,
                 dl: 4,
                 unused: 2,
+                faults: PadFaults {
+                    length_mismatch: 1,
+                    ..Default::default()
+                },
                 ..Default::default()
             }
         );
@@ -455,6 +588,7 @@ mod tests {
         // the next X-PAD field has a different size than the previous one
         let usage = pad.feed(&FPAD_CONTINUATION, &reversed(&[b'c'; 7]));
         assert_eq!((usage.dl, usage.overhead, usage.other), (7, 2, 0));
+        assert_eq!(usage.faults.missing_ci, 1);
     }
 
     #[test]
@@ -462,11 +596,12 @@ mod tests {
         let mut pad = PadDecoder::new(1);
         // CI list: DGLI (4 bytes), MOT start (6 bytes), end marker
         let mut xpad = vec![0x01, 0x2C, 0x00];
-        xpad.extend([0x00, 0x20, 0x00, 0x00]);
+        xpad.extend(with_crc(&[0x00, 0x20]));
         xpad.extend([0u8; 6]);
 
         let usage = pad.feed(&FPAD_CI, &reversed(&xpad));
         assert_eq!((usage.mot, usage.overhead, usage.unused), (10, 5, 0));
+        assert_eq!(usage.faults, PadFaults::default());
     }
 
     #[test]
@@ -477,11 +612,118 @@ mod tests {
         assert_eq!((usage.other, usage.mot), (4, 0));
     }
 
+    // an MSC data group of 10 bytes: header, 6 bytes, CRC
+    fn msc_data_group() -> Vec<u8> {
+        with_crc(&[0x40, 0x00, 1, 2, 3, 4, 5, 6])
+    }
+
+    #[test]
+    fn data_group_may_be_continued_after_an_au_without_xpad() {
+        let mut pad = PadDecoder::new(1);
+        let segment = with_crc(&[0x65, 0x00, b'a', b'b', b'c', b'd', b'e', b'f']);
+        // one subfield of 6 bytes, end marker - then 8 bytes as the field before
+        pad.feed(
+            &FPAD_CI,
+            &reversed(&[&[0x22, 0x00], &segment[..6]].concat()),
+        );
+        assert_eq!(pad.feed(&[0x00, 0x00], &[]), {
+            PadUsage {
+                overhead: 2,
+                ..Default::default()
+            }
+        });
+        let mut rest = segment[6..].to_vec();
+        rest.resize(8, 0);
+        let usage = pad.feed(&FPAD_CONTINUATION, &reversed(&rest));
+        assert_eq!((usage.dl, usage.faults), (8, PadFaults::default()));
+        // the segment is complete
+        assert!(pad.dl_dg.data.is_empty());
+    }
+
+    #[test]
+    fn reads_the_data_group_length_from_two_short_xpad_fields() {
+        const CI: [u8; 2] = [0x10, 0x02];
+        const CONTINUATION: [u8; 2] = [0x10, 0x00];
+        let mut pad = PadDecoder::new(1);
+        let dgli = with_crc(&[0x00, 10]);
+        let dg = msc_data_group();
+
+        let mut faults = PadFaults::default();
+        for (fpad, xpad) in [
+            (CI, [&[0x01], &dgli[..3]].concat()),
+            (CONTINUATION, vec![dgli[3], 0, 0, 0]),
+            (CI, [&[0x0C], &dg[..3]].concat()),
+            (CONTINUATION, dg[3..7].to_vec()),
+        ] {
+            faults += pad.feed(&fpad, &reversed(&xpad)).faults;
+        }
+        assert_eq!((pad.mot_dg.size_needed, pad.mot_dg.data.len()), (10, 7));
+
+        faults += pad
+            .feed(&CONTINUATION, &reversed(&[dg[7], dg[8], dg[9], 0]))
+            .faults;
+        assert_eq!(faults, PadFaults::default());
+        assert_eq!(pad.mot_dg.size_needed, 0);
+    }
+
+    #[test]
+    fn counts_mot_faults() {
+        // DGLI (4 bytes), MOT start (12 bytes), end marker
+        let field = |dgli: &[u8], dg: &[u8]| {
+            let mut xpad = [&[0x01, 0x6C, 0x00], dgli, dg].concat();
+            xpad.resize(3 + 4 + 12, 0);
+            reversed(&xpad)
+        };
+        let (dgli, dg) = (with_crc(&[0x00, 10]), msc_data_group());
+        let mut pad = PadDecoder::new(1);
+        let mut faults = |xpad: &[u8]| pad.feed(&FPAD_CI, xpad).faults;
+        let mot_crc = PadFaults {
+            mot_crc: 1,
+            ..Default::default()
+        };
+
+        assert_eq!(faults(&field(&dgli, &dg)), PadFaults::default());
+        // damaged data group, damaged length
+        let mut damaged = dg.clone();
+        damaged[4] ^= 1;
+        assert_eq!(faults(&field(&dgli, &damaged)), mot_crc);
+        assert_eq!(faults(&field(&[0, 11, dgli[2], dgli[3]], &dg)), mot_crc);
+
+        // no length at all
+        let mut xpad = [&[0x6C, 0x00], dg.as_slice()].concat();
+        xpad.resize(2 + 12, 0);
+        assert_eq!(faults(&reversed(&xpad)).missing_dgli, 1);
+    }
+
+    #[test]
+    fn checks_the_length_given_by_the_xpad_indicator() {
+        let mut pad = PadDecoder::new(1);
+        // short X-PAD with 5 bytes, no X-PAD with 4 bytes
+        let usage = pad.feed(&[0x10, 0x00], &[0; 5]);
+        assert_eq!(usage.faults.length_mismatch, 1);
+        let usage = pad.feed(&[0x00, 0x00], &[0; 4]);
+        assert_eq!(usage.faults.length_mismatch, 1);
+    }
+
+    #[test]
+    fn counts_no_faults_after_a_reception_error() {
+        let mut pad = PadDecoder::new(1);
+        pad.feed(&FPAD_CI, &reversed(&[0x02, 0x00, 0x45, 0x00, b'a', b'b']));
+        pad.lost();
+
+        // another length, and a data group without the lost length indicator
+        let usage = pad.feed(&FPAD_CONTINUATION, &[0; 9]);
+        assert_eq!(usage.faults, PadFaults::default());
+        pad.lost();
+        let usage = pad.feed(&FPAD_CI, &reversed(&[0x0C, 0x00, 0, 0, 0, 0]));
+        assert_eq!(usage.faults, PadFaults::default());
+    }
+
     #[test]
     fn dl_data_group_resets_before_new_start() {
         let mut dg = DlDataGroup::new();
 
-        assert!(dg.feed(&[0x41, 0x00, 0xAA]).is_none());
+        assert_eq!(dg.feed(&[0x41, 0x00, 0xAA]), Ok(None));
         assert_eq!(dg.size_needed, 6);
 
         dg.init();
@@ -489,6 +731,7 @@ mod tests {
         let segment = with_crc(&[0x41, 0x00, b'P', b'a']);
         let complete = dg
             .feed(&segment)
+            .unwrap()
             .expect("new DL data group should complete cleanly");
 
         assert_eq!(complete, segment);
@@ -502,9 +745,9 @@ mod tests {
         let mut damaged = segment.clone();
         damaged[3] ^= 0x01;
 
-        assert!(dg.feed(&damaged).is_none());
+        assert_eq!(dg.feed(&damaged), Err(PadCrcError));
         // the next one is not affected
-        assert_eq!(dg.feed(&segment), Some(segment));
+        assert_eq!(dg.feed(&segment), Ok(Some(segment)));
     }
 
     #[test]
@@ -513,6 +756,7 @@ mod tests {
 
         let one_tag = dg
             .feed(&with_crc(&[0x12, 0x00, 0x00, 0x04, 0x00, 0x02]))
+            .unwrap()
             .expect("one-tag DL+ command should complete at 8 bytes");
         assert_eq!(one_tag.len(), 8);
 
@@ -520,6 +764,7 @@ mod tests {
         padded.push(0x00);
         let two_tags = dg
             .feed(&padded)
+            .unwrap()
             .expect("two-tag DL+ command should complete with trailing padding dropped");
         assert_eq!(two_tags.len(), 11);
     }
