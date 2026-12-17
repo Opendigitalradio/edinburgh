@@ -9,9 +9,54 @@ use wasm_bindgen::JsValue;
 use futures::lock::Mutex;
 use futures::StreamExt;
 
-use shared::dab::bus::{init_event_bus, DabEvent};
-use shared::dab::DabSource;
-use shared::utils;
+use dablib::dab::bus::{init_event_bus, DabEvent};
+use dablib::dab::spi::binary::Document;
+use dablib::dab::spi::model::{ProgrammeInformation, ServiceInformation};
+use dablib::dab::spi::SpiRawObject;
+use dablib::dab::DabSource;
+use dablib::utils;
+use serde::Serialize;
+
+/// decode a binary SPI object ("7/0" service information, "7/1" programme information)
+#[wasm_bindgen(js_name = decodeSpiObject)]
+pub fn decode_spi_object(content_type: &str, body: &[u8]) -> Result<JsValue, JsValue> {
+    let doc = Document::decode(body).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let value = match content_type {
+        "7/0" => to_value(&ServiceInformation::from_document(&doc)),
+        "7/1" => to_value(
+            &ProgrammeInformation::from_document(&doc)
+                .ok_or_else(|| JsValue::from_str("no schedule in object"))?,
+        ),
+        _ => return Err(JsValue::from_str("unsupported content type")),
+    };
+    value.map_err(|e| e.into())
+}
+
+// SPI carousel object metadata - the body is attached as Uint8Array
+#[derive(Serialize)]
+struct SpiObjectInfo<'a> {
+    scid: u8,
+    address: u16,
+    transport_id: u16,
+    content_name: Option<&'a str>,
+    content_type: &'a str,
+    size: usize,
+    detected: &'static str,
+}
+
+impl<'a> From<&'a SpiRawObject> for SpiObjectInfo<'a> {
+    fn from(o: &'a SpiRawObject) -> Self {
+        Self {
+            scid: o.scid,
+            address: o.address,
+            transport_id: o.transport_id,
+            content_name: o.content_name.as_deref(),
+            content_type: &o.content_type,
+            size: o.body.len(),
+            detected: o.detected(),
+        }
+    }
+}
 
 #[derive(Clone)]
 #[wasm_bindgen]
@@ -54,6 +99,18 @@ impl EDI {
                         let data = to_value(&aac).unwrap();
                         Some(Self::create_event("aac_segment", &data))
                     }
+                    DabEvent::MotHeaderReceived(mot) => {
+                        let data = to_value(&mot).unwrap();
+                        Some(Self::create_event("mot_header", &data))
+                    }
+                    DabEvent::PadStatsUpdated(stats) => {
+                        let data = to_value(&stats).unwrap();
+                        Some(Self::create_event("pad_stats", &data))
+                    }
+                    DabEvent::MotProgress(progress) => {
+                        let data = to_value(&progress).unwrap();
+                        Some(Self::create_event("mot_progress", &data))
+                    }
                     DabEvent::MotImageReceived(mot) => {
                         let data = to_value(&mot).unwrap();
                         Some(Self::create_event("mot_image", &data))
@@ -61,6 +118,29 @@ impl EDI {
                     DabEvent::DlObjectReceived(dl) => {
                         let data = to_value(&dl).unwrap();
                         Some(Self::create_event("dl_object", &data))
+                    }
+                    DabEvent::SpiServiceInformationReceived(si) => {
+                        let data = to_value(&si).unwrap();
+                        Some(Self::create_event("spi_si", &data))
+                    }
+                    DabEvent::SpiProgrammeInformationReceived(pi) => {
+                        let data = to_value(&pi).unwrap();
+                        Some(Self::create_event("spi_pi", &data))
+                    }
+                    DabEvent::SpiServiceLogoReceived(logo) => {
+                        let data = to_value(&logo).unwrap();
+                        Some(Self::create_event("spi_logo", &data))
+                    }
+                    DabEvent::SpiCarouselStatusUpdated(status) => {
+                        let data = to_value(&status).unwrap();
+                        Some(Self::create_event("spi_status", &data))
+                    }
+                    DabEvent::SpiRawObjectReceived(object) => {
+                        let data = to_value(&SpiObjectInfo::from(object)).unwrap();
+                        // body as Uint8Array (serde would create a plain array of numbers)
+                        let body = web_sys::js_sys::Uint8Array::from(object.body.as_slice());
+                        let _ = web_sys::js_sys::Reflect::set(&data, &"body".into(), &body);
+                        Some(Self::create_event("spi_object", &data))
                     }
                     _ => None,
                 };

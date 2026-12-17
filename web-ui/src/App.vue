@@ -21,6 +21,8 @@ import Panel from '@/components/ui/Panel.vue'
 import Connection from '@/components/edi/connection/Connection.vue'
 import Ensemble from '@/components/edi/ensemble/Ensemble.vue'
 import ServiceTable from '@/components/edi/ensemble/ServiceTable.vue'
+import Spi from '@/components/edi/spi/Spi.vue'
+import PadChart from '@/components/edi/service-detail/PadChart.vue'
 import ServiceDetail from '@/components/edi/service-detail/Service.vue'
 import ServiceList from '@/components/edi/service-list/Services.vue'
 
@@ -73,6 +75,10 @@ interface Analyser {
   r: AnalyserNode
 }
 
+// what the decoder is configured from - a new bitrate alone needs no reconfiguration
+const decoderConfigKey = (f?: Types.AudioFormat) =>
+  f ? `${f.codec} ${f.samplerate} kHz [${new Uint8Array(f.asc).join(',')}]` : undefined
+
 class EDInburgh {
   edi: EDI
   ws: WebSocket | null = null
@@ -84,6 +90,7 @@ class EDInburgh {
   useFAAD2Decoder: boolean = true
   analyser: Analyser | null = null
   analyserReading = false
+  lastDecoderRecovery = 0
 
   // faad decoder
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -96,6 +103,13 @@ class EDInburgh {
   updateEnsemble: typeof useEDIStore.prototype.updateEnsemble
   updateDL: typeof useEDIStore.prototype.updateDL
   updateSLS: typeof useEDIStore.prototype.updateSLS
+  updateLogo: typeof useEDIStore.prototype.updateLogo
+  updateSlsProgress: typeof useEDIStore.prototype.updateSlsProgress
+  updatePadStats: typeof useEDIStore.prototype.updatePadStats
+  updateSpiStatus: typeof useEDIStore.prototype.updateSpiStatus
+  updateSpiServiceInformation: typeof useEDIStore.prototype.updateSpiServiceInformation
+  updateSpiProgrammeInformation: typeof useEDIStore.prototype.updateSpiProgrammeInformation
+  updateSpiObject: typeof useEDIStore.prototype.updateSpiObject
   selectService: typeof useEDIStore.prototype.selectService
   setAudioFormat: typeof useEDIStore.prototype.setAudioFormat
   setPlayerState: typeof usePlayerStore.prototype.setState
@@ -111,6 +125,13 @@ class EDInburgh {
     updateEnsemble,
     updateDL,
     updateSLS,
+    updateLogo,
+    updateSlsProgress,
+    updatePadStats,
+    updateSpiStatus,
+    updateSpiServiceInformation,
+    updateSpiProgrammeInformation,
+    updateSpiObject,
     selectService,
     setAudioFormat,
     setPlayerState,
@@ -122,6 +143,13 @@ class EDInburgh {
     updateEnsemble: typeof useEDIStore.prototype.updateEnsemble
     updateDL: typeof useEDIStore.prototype.updateDL
     updateSLS: typeof useEDIStore.prototype.updateSLS
+    updateLogo: typeof useEDIStore.prototype.updateLogo
+    updateSlsProgress: typeof useEDIStore.prototype.updateSlsProgress
+    updatePadStats: typeof useEDIStore.prototype.updatePadStats
+    updateSpiStatus: typeof useEDIStore.prototype.updateSpiStatus
+    updateSpiServiceInformation: typeof useEDIStore.prototype.updateSpiServiceInformation
+    updateSpiProgrammeInformation: typeof useEDIStore.prototype.updateSpiProgrammeInformation
+    updateSpiObject: typeof useEDIStore.prototype.updateSpiObject
     selectService: typeof useEDIStore.prototype.selectService
     setAudioFormat: typeof useEDIStore.prototype.setAudioFormat
     setPlayerState: typeof usePlayerStore.prototype.setState
@@ -136,6 +164,13 @@ class EDInburgh {
     this.updateEnsemble = updateEnsemble
     this.updateDL = updateDL
     this.updateSLS = updateSLS
+    this.updateLogo = updateLogo
+    this.updateSlsProgress = updateSlsProgress
+    this.updatePadStats = updatePadStats
+    this.updateSpiStatus = updateSpiStatus
+    this.updateSpiServiceInformation = updateSpiServiceInformation
+    this.updateSpiProgrammeInformation = updateSpiProgrammeInformation
+    this.updateSpiObject = updateSpiObject
     this.selectService = selectService
     this.setAudioFormat = setAudioFormat
     this.setPlayerState = setPlayerState
@@ -168,6 +203,34 @@ class EDInburgh {
       await this.updateDL(e.detail as Types.DL)
     })
 
+    edi.addEventListener('pad_stats', async (e: CustomEvent) => {
+      await this.updatePadStats(e.detail as Types.PadStats)
+    })
+
+    edi.addEventListener('mot_progress', async (e: CustomEvent) => {
+      await this.updateSlsProgress(e.detail as Types.SlsProgress)
+    })
+
+    edi.addEventListener('spi_logo', async (e: CustomEvent) => {
+      await this.updateLogo(e.detail as Types.SpiLogo)
+    })
+
+    edi.addEventListener('spi_status', async (e: CustomEvent) => {
+      await this.updateSpiStatus(e.detail as Types.SpiCarouselStatus)
+    })
+
+    edi.addEventListener('spi_si', async (e: CustomEvent) => {
+      await this.updateSpiServiceInformation(e.detail as Types.SpiServiceInformation)
+    })
+
+    edi.addEventListener('spi_pi', async (e: CustomEvent) => {
+      await this.updateSpiProgrammeInformation(e.detail as Types.SpiProgrammeInformation)
+    })
+
+    edi.addEventListener('spi_object', async (e: CustomEvent) => {
+      await this.updateSpiObject(e.detail as Types.SpiObject)
+    })
+
     edi.addEventListener('aac_segment', async (e: CustomEvent) => {
       const aacSegment = e.detail as Types.AACSegment
 
@@ -193,13 +256,25 @@ class EDInburgh {
 
     this.edi = edi
 
-    // Watch for selected SID changes
+    // Watch for selected service and audio format changes
     watch(
-      () => this.selectedService.value?.scid,
-      async (newScid, oldScid) => {
-        if (newScid !== oldScid) {
+      [
+        () => this.selectedService.value?.scid,
+        () => decoderConfigKey(this.selectedService.value?.audioFormat),
+      ],
+      async ([newScid, newConfig], [oldScid, oldConfig] = []) => {
+        if (newScid === undefined && oldScid !== undefined) {
+          // the selected service left the ensemble
+          await this.fadeOut(0.1)
+          await this.stopService()
+        } else if (newScid !== oldScid) {
           await this.resetAudioDecoder(this.selectedService.value?.audioFormat)
           await this.startAnalyser()
+          await this.fadeIn(0.2)
+        } else if (newConfig && newConfig !== oldConfig) {
+          // encoder configuration changed (or the format was not known when selecting)
+          console.info('EDInburgh: audio format changed', oldConfig, '->', newConfig)
+          await this.resetAudioDecoder(this.selectedService.value!.audioFormat!)
           await this.fadeIn(0.2)
         }
         // this.decodeAudio = true
@@ -254,12 +329,11 @@ class EDInburgh {
     return `${isHttps ? 'wss://' : 'ws://'}${document.location.host}${path}/${host}/${port}/`
   }
 
-  async connect(conn: { host: string; port: number }): Promise<void> {
-    // const uri = `ws://localhost:9000/ws/${conn.host}/${conn.port}/`
+  // host/port go through the frame-forwarder, url connects directly (e.g. air-receiver /edi)
+  async connect(conn: { host: string; port: number } | { url: string }): Promise<void> {
+    const uri = 'url' in conn ? conn.url : this.getWsUri(conn.host, conn.port)
 
-    const uri = this.getWsUri(conn.host, conn.port)
-
-    console.log('EDInburgh:connect', conn.host, conn.port, uri)
+    console.log('EDInburgh:connect', uri)
 
     const ws = new WebSocket(uri)
 
@@ -355,23 +429,7 @@ class EDInburgh {
 
     gainFadeNode.connect(audioContext.destination)
 
-    let decoder: FAAD2Decoder | AudioDecoder | null = null
-
-    if (this.useFAAD2Decoder) {
-      decoder = new FAAD2Decoder({
-        output: (audioData) => {
-          this.playDecodedAudio(audioData)
-        },
-        error: (e) => console.error('Decoder error:', e),
-      })
-    } else {
-      decoder = new AudioDecoder({
-        output: (audioData) => {
-          this.playDecodedAudio(audioData)
-        },
-        error: (e) => console.error('Decoder error:', e),
-      })
-    }
+    const decoder = this.createDecoder()
 
     this.audioContext = audioContext
     this.workletNode = workletNode
@@ -383,7 +441,30 @@ class EDInburgh {
       r: analyserR,
     }
   }
-  async resetAudioDecoder(audioFormat: Types.AudioFormat): Promise<void> {
+  createDecoder(): FAAD2Decoder | AudioDecoder {
+    const init = {
+      output: (audioData: AudioData) => {
+        this.playDecodedAudio(audioData)
+      },
+      error: (e: DOMException) => this.recoverDecoder(e),
+    }
+    return this.useFAAD2Decoder ? new FAAD2Decoder(init) : new AudioDecoder(init)
+  }
+
+  // decoder errors: reconfigure from the current audio format, at most every 2 seconds
+  async recoverDecoder(err: unknown): Promise<void> {
+    console.error('Decoder error:', err)
+
+    const audioFormat = this.selectedService.value?.audioFormat
+    if (!this.decodeAudio || !audioFormat || Date.now() - this.lastDecoderRecovery < 2000) {
+      return
+    }
+
+    this.lastDecoderRecovery = Date.now()
+    await this.resetAudioDecoder(audioFormat)
+  }
+
+  async resetAudioDecoder(audioFormat?: Types.AudioFormat): Promise<void> {
     console.log('EDInburgh: resetAudioDecoder', audioFormat)
 
     if (!this.decoder) {
@@ -397,6 +478,11 @@ class EDInburgh {
     }
 
     this.setPlayerState('stopped')
+
+    // a WebCodecs decoder is closed after an error and cannot be reused
+    if ('state' in this.decoder && this.decoder.state === 'closed') {
+      this.decoder = this.createDecoder()
+    }
 
     this.decoder.reset()
 
@@ -448,10 +534,9 @@ class EDInburgh {
     })
 
     try {
-      this.decoder.decode(chunk)
+      await this.decoder.decode(chunk)
     } catch (err) {
-      console.warn('Decoder error:', err)
-      // await this.resetAudioDecoder()
+      await this.recoverDecoder(err)
     }
   }
 
@@ -603,6 +688,13 @@ const {
   updateEnsemble,
   updateDL,
   updateSLS,
+  updateLogo,
+  updateSlsProgress,
+  updatePadStats,
+  updateSpiStatus,
+  updateSpiServiceInformation,
+  updateSpiProgrammeInformation,
+  updateSpiObject,
   selectService,
   setAudioFormat,
   reset: resetStore,
@@ -618,6 +710,13 @@ const edinburgh = new EDInburgh({
   updateEnsemble,
   updateDL,
   updateSLS,
+  updateLogo,
+  updateSlsProgress,
+  updatePadStats,
+  updateSpiStatus,
+  updateSpiServiceInformation,
+  updateSpiProgrammeInformation,
+  updateSpiObject,
   selectService,
   setAudioFormat,
   setPlayerState,
@@ -644,11 +743,13 @@ const reset = async () => {
 
 const { ediHost, ediPort } = storeToRefs(useEDIStore())
 
-const selectEnsemble = async (conn: { host: string; port: number }) => {
+const selectEnsemble = async (conn: { host: string; port: number } | { url: string }) => {
   await edinburgh.reset()
   await resetStore()
-  ediHost.value = conn.host
-  ediPort.value = conn.port
+  if ('host' in conn) {
+    ediHost.value = conn.host
+    ediPort.value = conn.port
+  }
   await connect(conn)
 }
 
@@ -659,14 +760,23 @@ const selectEnsemble = async (conn: { host: string; port: number }) => {
 // const colorMode = computed(() => store.value === 'auto' ? system.value : store.value)
 
 const serviceTableExpanded = useStorage('edi/ensemble/service-table/expanded', false)
+const spiExpanded = useStorage('edi/ensemble/spi/expanded', false)
+const padExpanded = useStorage('edi/service/pad/expanded', false)
 const ensembleDiscoveryExpanded = useStorage('edi/ensemble/ensemble-discovery/expanded', false)
 
 const toggleServiceTable = () => {
+  spiExpanded.value = false
   ensembleDiscoveryExpanded.value = false
   serviceTableExpanded.value = !serviceTableExpanded.value
 }
+const toggleSpi = () => {
+  serviceTableExpanded.value = false
+  ensembleDiscoveryExpanded.value = false
+  spiExpanded.value = !spiExpanded.value
+}
 const toggleEnsembleDiscovery = () => {
   serviceTableExpanded.value = false
+  spiExpanded.value = false
   ensembleDiscoveryExpanded.value = !ensembleDiscoveryExpanded.value
 }
 </script>
@@ -691,7 +801,12 @@ const toggleEnsembleDiscovery = () => {
             <span v-if="serviceTableExpanded" class="icon icon--close">⌃</span>
             <span v-else class="icon icon--open">⌄</span>
           </div>
-          <div @click.prevent="toggleEnsembleDiscovery()" class="toggle">
+          <div @click.prevent="toggleSpi()" class="toggle">
+            <span class="label">SPI</span>
+            <span v-if="spiExpanded" class="icon icon--close">⌃</span>
+            <span v-else class="icon icon--open">⌄</span>
+          </div>
+          <div @click.prevent="toggleEnsembleDiscovery()" class="toggle toggle--right">
             <span class="label">Ensemble Discovery</span>
             <span v-if="ensembleDiscoveryExpanded" class="icon icon--close">⌃</span>
             <span v-else class="icon icon--open">⌄</span>
@@ -700,12 +815,28 @@ const toggleEnsembleDiscovery = () => {
       </template>
       <template #sub-content>
         <ServiceTable v-if="serviceTableExpanded" @select="(sid) => edinburgh.playService(sid)" />
+        <Spi v-if="spiExpanded" />
         <EnsembleDiscovery v-if="ensembleDiscoveryExpanded" @select="selectEnsemble" />
       </template>
     </Panel>
 
     <Panel class="service-detail">
       <ServiceDetail :level="edinburgh.level.value" />
+      <template #sub-navigation>
+        <div class="sub-navigation">
+          <div @click.prevent="padExpanded = !padExpanded" class="toggle">
+            <span class="label">PAD</span>
+            <span v-if="padExpanded" class="icon icon--close">⌃</span>
+            <span v-else class="icon icon--open">⌄</span>
+          </div>
+        </div>
+      </template>
+      <template #sub-content>
+        <div v-if="padExpanded" class="pad-panel">
+          <PadChart v-if="selectedService?.padStats?.length" :samples="selectedService.padStats" />
+          <span v-else class="message">no PAD statistics received</span>
+        </div>
+      </template>
     </Panel>
 
     <Panel class="service-list">
@@ -751,33 +882,36 @@ main {
       margin-top: -8px;
       border-bottom: 1px solid hsl(var(--c-fg));
     }
+  }
 
-    .sub-navigation {
+  .sub-navigation {
+    display: flex;
+    gap: 48px;
+    padding: 0 8px;
+    border-top: 1px solid hsl(var(--c-fg));
+    .toggle {
       display: flex;
-      gap: 8px;
-      padding: 0 8px;
-      border-top: 1px solid hsl(var(--c-fg));
-      justify-content: space-between;
-      .toggle {
-        display: flex;
-        align-items: center;
-        gap: 4px;
-        height: 24px;
-        cursor: pointer;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      cursor: pointer;
 
-        > .label {
-          font-family: var(--t-family-mono);
-          font-size: var(--t-fs-s);
+      &--right {
+        margin-left: auto;
+      }
+
+      > .label {
+        font-family: var(--t-family-mono);
+        font-size: var(--t-fs-s);
+      }
+
+      > .icon {
+        font-family: var(--t-family-mono);
+        &--open {
+          margin-top: -9px;
         }
-
-        > .icon {
-          font-family: var(--t-family-mono);
-          &--open {
-            margin-top: -9px;
-          }
-          &--close {
-            margin-top: 5px;
-          }
+        &--close {
+          margin-top: 5px;
         }
       }
     }
@@ -786,6 +920,21 @@ main {
   .service-detail {
     margin-bottom: 20px;
     padding: 8px;
+    padding-bottom: 0;
+
+    .sub-navigation {
+      margin-top: 8px;
+    }
+
+    .pad-panel {
+      border-top: 1px solid hsl(var(--c-fg));
+      padding: 8px;
+
+      > .message {
+        font-family: var(--t-family-mono);
+        font-size: var(--t-fs-s);
+      }
+    }
   }
 
   .service-list {

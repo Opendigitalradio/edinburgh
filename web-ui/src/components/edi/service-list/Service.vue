@@ -34,6 +34,9 @@ const hasDlPlus = computed(() => {
     </div>
     <div class="svc">
       <div class="label">
+        <!--
+        <img v-if="service.logo?.url" :src="service.logo.url" alt="" class="logo" />
+        -->
         <span>{{ service?.label ?? '-' }}</span>
       </div>
       <div class="dl">
@@ -96,6 +99,13 @@ const hasDlPlus = computed(() => {
       grid-area: label;
       display: flex;
       align-items: center;
+      gap: 8px;
+
+      > .logo {
+        width: 24px;
+        height: 24px;
+        object-fit: contain;
+      }
     }
 
     > .dl {

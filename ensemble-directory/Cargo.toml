@@ -5,7 +5,7 @@ edition = "2021"
 description = "Ensemble directory service"
 
 [dependencies]
-shared = { path = "../shared" }
+dablib = { path = "../dablib" }
 clap = { version = "4.5.32", features = ["derive"] }
 tokio = { version = "1.44.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 axum = "0.8.4"

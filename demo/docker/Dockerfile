@@ -23,8 +23,8 @@ RUN set -eux && \
 RUN cargo install wasm-pack && \
     rustup target add wasm32-unknown-unknown
 
-# shared lib
-COPY shared ./shared
+# dablib
+COPY dablib ./dablib
 
 # frame forwarder
 COPY frame-forwarder ./frame-forwarder

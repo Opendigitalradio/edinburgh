@@ -4,10 +4,11 @@ pub mod sls;
 mod term_guard;
 use term_guard::TermGuard;
 
+use dablib::dab::mot::MotImage;
+use dablib::dab::pad::dl::DlObject;
+use dablib::dab::spi::SpiCarouselStatus;
+use dablib::dab::{DabStats, Ensemble, Subchannel, Transport};
 use humansize::{format_size, DECIMAL};
-use shared::dab::pad::dl::DlObject;
-use shared::dab::pad::mot::MotImage;
-use shared::dab::{DabStats, Ensemble, Subchannel};
 use std::{io, time::Duration};
 
 use derive_more::Debug;
@@ -46,6 +47,7 @@ pub enum TuiEvent {
     DlObjectReceived(DlObject),
     MotImageReceived(MotImage),
     DabStatsUpdated(DabStats),
+    SpiCarouselStatusUpdated(SpiCarouselStatus),
 }
 
 pub enum TuiCommand {
@@ -63,6 +65,7 @@ pub struct TuiState {
     pub dl_objects: Vec<(u8, Option<DlObject>)>,
     pub sls_images: Vec<(u8, Option<SLSImage>)>,
     pub edi_stats: DabStats,
+    pub spi_status: Option<SpiCarouselStatus>,
     pub show_meter: bool,
     pub show_sls: bool,
     pub levels: AudioLevels,
@@ -82,6 +85,7 @@ impl TuiState {
             dl_objects: Vec::new(),
             sls_images: Vec::new(),
             edi_stats: DabStats::new(), // should we rather use option & none here?
+            spi_status: None,
             show_meter: false,
             show_sls: false,
             levels: AudioLevels::new(),
@@ -103,7 +107,16 @@ impl TuiState {
                     .find(|sub| sub.id == scid)
                     .cloned();
 
-                let audio_format = svc.components.first().and_then(|c| c.audio_format.clone());
+                let component = svc.components.first();
+                let audio_format = component.and_then(|c| c.audio_format.clone());
+
+                // data components: show the user applications instead of an audio format
+                let data_format = component
+                    .filter(|c| c.transport != Transport::StreamAudio)
+                    .map(|c| {
+                        let apps: Vec<String> = c.user_apps.iter().map(|a| a.to_string()).collect();
+                        format!("data {}", apps.join(" "))
+                    });
 
                 ServiceRow {
                     sid: format!("0x{:04X}", svc.sid),
@@ -116,6 +129,7 @@ impl TuiState {
                     subchannel,
                     format: audio_format
                         .map(|x| format!("{}", x))
+                        .or(data_format)
                         .unwrap_or_else(|| "-".into()),
                 }
             })
@@ -227,8 +241,21 @@ pub async fn run_tui(
             ///////////////////////////////////////////////////////////
             // ensemble info
             ///////////////////////////////////////////////////////////
+            let spi_info = state
+                .spi_status
+                .as_ref()
+                .map(|s| {
+                    let invalid = if s.invalid > 0 {
+                        format!(" ({} invalid)", s.invalid)
+                    } else {
+                        String::new()
+                    };
+                    format!(" • SPI {}/{}{}", s.received, s.objects, invalid)
+                })
+                .unwrap_or_default();
+
             let ensemble_left = Paragraph::new(format!(
-                "{}\n0x{:04X}",
+                "{}\n0x{:04X}{}",
                 state
                     .current_ensemble
                     .as_ref()
@@ -239,6 +266,7 @@ pub async fn run_tui(
                     .as_ref()
                     .and_then(|e| e.eid)
                     .unwrap_or(0),
+                spi_info,
             ))
             .block(
                 Block::default()
@@ -390,7 +418,7 @@ pub async fn run_tui(
                 rows,
                 [
                     Constraint::Length(8),
-                    Constraint::Length(8),
+                    Constraint::Length(10),
                     Constraint::Length(18),
                     Constraint::Fill(1),
                     Constraint::Length(18),
@@ -587,8 +615,9 @@ pub async fn run_tui(
                         break;
                     }
                     KeyCode::Esc => {
-                        let _ = cmd_tx.send(TuiCommand::Shutdown);
-                        break;
+                        if state.show_sls {
+                            state.show_sls = false;
+                        }
                     }
                     KeyCode::Up => {
                         if let Some(selected) = state.table_state.selected() {
@@ -641,6 +670,9 @@ pub async fn run_tui(
                 }
                 TuiEvent::DabStatsUpdated(s) => {
                     state.update_edi_stats(s);
+                }
+                TuiEvent::SpiCarouselStatusUpdated(s) => {
+                    state.spi_status = Some(s);
                 }
                 #[allow(unreachable_patterns)]
                 _ => {}

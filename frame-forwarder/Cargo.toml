@@ -5,7 +5,7 @@ edition = "2021"
 description = "Websocket proxy-server that extracts EDI AF-frames from TCP stream."
 
 [dependencies]
-shared = { path = "../shared" }
+dablib = { path = "../dablib" }
 bytes = "1.10.1"
 tungstenite = "0.26.2"
 tokio = { version = "1.44.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
